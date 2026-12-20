@@ -20,6 +20,7 @@ from galaxy.api.types import Authentication, GameTime, NextStep, FriendInfo, Gam
 from backend import BackendClient
 from local_client import LocalClient
 from local_file_parser import LocalParser
+from vdat import decrypt_vdat, is_vdat
 from local_game_status import ProcessWatcher, GameStatusNotifier
 from local_helper import get_local_game_path, get_size_at_path
 from definitions import GameStatus, UbisoftGame, GameType, System, SYSTEM
@@ -212,7 +213,7 @@ class UplayPlugin(Plugin):
                                     ubiplus_games.append(UbisoftGame(
                                         space_id=game.get('spaceId', ''),
                                         launch_id='', install_id='', third_party_id='',
-                                        name=game.get('name', 'Unknown'), path='', type=GameType.New,
+                                        name=game.get('displayName') or game.get('name') or 'Unknown', path='', type=GameType.New,
                                         special_registry_path='', exe='',
                                         status=GameStatus.Unknown, owned=True
                                     ))
@@ -251,10 +252,17 @@ class UplayPlugin(Plugin):
                 configuration_data = self.local_client.read_config()
                 if configuration_data is None:
                     return
+                if is_vdat(configuration_data):
+                    try:
+                        configuration_data = decrypt_vdat(configuration_data)
+                    except Exception as e:
+                        log.error(f"Failed to decrypt configurations cache: {repr(e)}")
+                        return
                 p = LocalParser()
                 games = []
                 for game in p.parse_games(configuration_data):
                     games.append(game)
+                log.info(f"Parsed {len(games)} local games from configuration")
                 self.games_collection.extend(games)
             except scanner.ScannerError as e:
                 log.error(f"Scanner error while parsing configuration, yaml is probably corrupted {repr(e)}")
@@ -264,8 +272,16 @@ class UplayPlugin(Plugin):
             ownership_data = self.local_client.read_ownership()
             if ownership_data is None:
                 return
+            ownership_offset = 0x108
+            if is_vdat(ownership_data):
+                try:
+                    ownership_data = decrypt_vdat(ownership_data)
+                except Exception as e:
+                    log.error(f"Failed to decrypt ownership cache: {repr(e)}")
+                    return
+                ownership_offset = 0
             p = LocalParser()
-            ownership_records = p.get_owned_local_games(ownership_data)
+            ownership_records = p.get_owned_local_games(ownership_data, start_offset=ownership_offset)
             log.info(f"Ownership Records {ownership_records}")
             for game in self.games_collection:
                 if game.install_id:

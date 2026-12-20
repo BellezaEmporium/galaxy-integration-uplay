@@ -95,6 +95,15 @@ class LocalClient(object):
             pass
         return False, ''
 
+    @staticmethod
+    def _find_existing_file(candidates, description):
+        for candidate in candidates:
+            if os.access(candidate, os.F_OK):
+                log.info('Using %s file: %s', description, candidate)
+                return candidate
+        log.warning('No %s file found in: %s', description, candidates)
+        return None
+
     def refresh(self):
         if SYSTEM == System.MACOS:
             return
@@ -104,29 +113,38 @@ class LocalClient(object):
             if not self._is_installed:
                 log.info('Local client installed')
                 self._is_installed = True
-            if os.access(os.path.join(APPDATA_PATH, "cache", "configuration", "configurations"), os.F_OK):
-                self.configurations_path = os.path.join(APPDATA_PATH, "cache", "configuration", "configurations")
-                log.info('Using AppData path instead of Registry path for configurations file')
-            else:
-                self.configurations_path = os.path.join(path, "cache", "configuration", "configurations")
-                log.info('Using Registry path for configurations file')
+            appdata_cache = os.path.join(APPDATA_PATH, "cache")
+            registry_cache = os.path.join(path, "cache")
+            # Since Ubisoft Connect 13423 cache files are encrypted and have .vdat extension
+            self.configurations_path = self._find_existing_file(
+                [
+                    os.path.join(appdata_cache, "configuration", "configurations.vdat"),
+                    os.path.join(appdata_cache, "configuration", "configurations"),
+                    os.path.join(registry_cache, "configuration", "configurations.vdat"),
+                    os.path.join(registry_cache, "configuration", "configurations"),
+                ],
+                "configurations",
+            )
             # This file is only present in the launcher install path found in registry
             self.launcher_log_path = os.path.join(path, "logs", "launcher_log.txt")
             if self.user_id is not None:
-                # Check if ownership file exists in AppData
-                if os.access(os.path.join(APPDATA_PATH, "cache", "ownership", self.user_id), os.F_OK):
-                    self.ownership_path = os.path.join(APPDATA_PATH, "cache", "ownership", self.user_id)
-                    log.info('Using AppData path instead of Registry path for ownership file')
-                else:
-                    self.ownership_path = os.path.join(path, "cache", "ownership", self.user_id)
-                    log.info('Using Registry path for ownership file')
-                # Check if settings file exists in AppData
-                if os.access(os.path.join(APPDATA_PATH, "cache", "settings", self.user_id), os.F_OK):
-                    self.settings_path = os.path.join(APPDATA_PATH, "cache", "settings", self.user_id)
-                    log.info('Using AppData path instead of Registry path for settings file')
-                else:
-                    self.settings_path = os.path.join(path, "cache", "settings", self.user_id)
-                    log.info('Using Registry path for settings file')
+                self.ownership_path = self._find_existing_file(
+                    [
+                        os.path.join(appdata_cache, "ownership", f"{self.user_id}.vdat"),
+                        os.path.join(appdata_cache, "ownership", self.user_id),
+                        os.path.join(registry_cache, "ownership", f"{self.user_id}.vdat"),
+                        os.path.join(registry_cache, "ownership", self.user_id),
+                    ],
+                    "ownership",
+                )
+                # Settings .vdat cache uses a new protobuf layout that is not parsed by this plugin
+                self.settings_path = self._find_existing_file(
+                    [
+                        os.path.join(appdata_cache, "settings", self.user_id),
+                        os.path.join(registry_cache, "settings", self.user_id),
+                    ],
+                    "settings",
+                )
         else:
             if self._is_installed:
                 log.info('Local client uninstalled')

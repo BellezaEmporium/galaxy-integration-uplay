@@ -181,9 +181,8 @@ class LocalParser:
 
         return records
 
-    def _parse_ownership(self) -> list[int]:
+    def _parse_ownership(self, global_offset: int = 0x108) -> list[int]:
         ownership_content = self.ownership_raw
-        global_offset = 0x108
         records: list[int] = []
 
         if ownership_content is None:
@@ -381,9 +380,9 @@ class LocalParser:
             if isinstance(yaml_object, dict) and "root" in yaml_object:
                 yield self._parse_game(yaml_object, game["install_id"], game["launch_id"])
 
-    def get_owned_local_games(self, ownership_data: bytes | bytearray) -> list[int]:
+    def get_owned_local_games(self, ownership_data: bytes | bytearray, start_offset: int = 0x108) -> list[int]:
         self.ownership_raw = ownership_data
-        return self._parse_ownership()
+        return self._parse_ownership(start_offset)
 
     def get_game_tags(self, settings_data: bytes | bytearray) -> tuple[set[str], set[str]]:
         self.settings_raw = settings_data
