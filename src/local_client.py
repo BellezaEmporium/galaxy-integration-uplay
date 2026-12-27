@@ -42,12 +42,9 @@ class LocalClient(object):
             return os.access(self.settings_path, os.R_OK)
 
     def configurations_accessible(self):
-        if self.configurations_path is None:
-            return False
-        else:
-            return os.access(self.configurations_path, os.R_OK)
+        return bool(self.configuration_candidates())
 
-    def __read_file(self, filepath):
+    def read_file(self, filepath):
         try:
             with open(filepath, 'rb') as f:
                 return f.read()
@@ -55,14 +52,27 @@ class LocalClient(object):
             log.warning(f'file not found [{e}]')
             return None
 
-    def read_config(self):
-        return self.__read_file(self.configurations_path)
+    def read_config(self, filepath=None):
+        return self.read_file(filepath or self.configurations_path)
 
-    def read_ownership(self):
-        return self.__read_file(self.ownership_path)
+    def read_ownership(self, filepath=None):
+        return self.read_file(filepath or self.ownership_path)
 
-    def read_settings(self):
-        return self.__read_file(self.settings_path)
+    def read_settings(self, filepath=None):
+        return self.read_file(filepath or self.settings_path)
+
+    @staticmethod
+    def _readable_candidates(paths):
+        return [path for path in dict.fromkeys(paths) if path and os.path.isfile(path) and os.access(path, os.R_OK)]
+
+    def configuration_candidates(self):
+        return self._readable_candidates(getattr(self, 'configurations_paths', []))
+
+    def ownership_candidates(self):
+        return self._readable_candidates(getattr(self, 'ownership_paths', []))
+
+    def settings_candidates(self):
+        return self._readable_candidates(getattr(self, 'settings_paths', []))
 
     @property
     def is_installed(self):
@@ -104,36 +114,35 @@ class LocalClient(object):
             if not self._is_installed:
                 log.info('Local client installed')
                 self._is_installed = True
-            if os.access(os.path.join(APPDATA_PATH, "cache", "configuration", "configurations"), os.F_OK):
-                self.configurations_path = os.path.join(APPDATA_PATH, "cache", "configuration", "configurations")
-                log.info('Using AppData path instead of Registry path for configurations file')
-            else:
-                self.configurations_path = os.path.join(path, "cache", "configuration", "configurations")
-                log.info('Using Registry path for configurations file')
+            self.configurations_paths = [
+                os.path.join(APPDATA_PATH, "cache", "configuration", "configurations"),
+                os.path.join(path, "cache", "configuration", "configurations"),
+            ]
+            self.configurations_path = next(iter(self.configuration_candidates()), None)
+            log.info('Found %d readable local configuration candidate(s)', len(self.configuration_candidates()))
             # This file is only present in the launcher install path found in registry
             self.launcher_log_path = os.path.join(path, "logs", "launcher_log.txt")
             if self.user_id is not None:
-                # Check if ownership file exists in AppData
-                if os.access(os.path.join(APPDATA_PATH, "cache", "ownership", self.user_id), os.F_OK):
-                    self.ownership_path = os.path.join(APPDATA_PATH, "cache", "ownership", self.user_id)
-                    log.info('Using AppData path instead of Registry path for ownership file')
-                else:
-                    self.ownership_path = os.path.join(path, "cache", "ownership", self.user_id)
-                    log.info('Using Registry path for ownership file')
-                # Check if settings file exists in AppData
-                if os.access(os.path.join(APPDATA_PATH, "cache", "settings", self.user_id), os.F_OK):
-                    self.settings_path = os.path.join(APPDATA_PATH, "cache", "settings", self.user_id)
-                    log.info('Using AppData path instead of Registry path for settings file')
-                else:
-                    self.settings_path = os.path.join(path, "cache", "settings", self.user_id)
-                    log.info('Using Registry path for settings file')
+                self.ownership_paths = [
+                    os.path.join(APPDATA_PATH, "cache", "ownership", self.user_id),
+                    os.path.join(path, "cache", "ownership", self.user_id),
+                ]
+                self.ownership_path = next(iter(self.ownership_candidates()), None)
+                self.settings_paths = [
+                    os.path.join(APPDATA_PATH, "cache", "settings", self.user_id),
+                    os.path.join(path, "cache", "settings", self.user_id),
+                ]
+                self.settings_path = next(iter(self.settings_candidates()), None)
         else:
             if self._is_installed:
                 log.info('Local client uninstalled')
             self._is_installed = False
             self.configurations_path = None
+            self.configurations_paths = []
             self.ownership_path = None
+            self.ownership_paths = []
             self.settings_path = None
+            self.settings_paths = []
             self.launcher_log_path = None
 
     def ownership_changed(self):

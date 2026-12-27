@@ -1,6 +1,7 @@
 import sys
 from dataclasses import dataclass
 from enum import Enum
+from typing import Optional
 import psutil as psutil
 
 from galaxy.api.types import LocalGameState, LocalGame, Game, LicenseInfo, LicenseType
@@ -46,7 +47,7 @@ class ProcessType(Enum):
 
 
 @dataclass
-class UbisoftGame(object):
+class UbisoftGame:
     space_id: str
     launch_id: str
     install_id: str
@@ -56,10 +57,10 @@ class UbisoftGame(object):
     type: GameType
     special_registry_path: str
     exe: str
-    owned: bool | None = None
-    considered_for_sending: bool = False
-    status: GameStatus | None = GameStatus.Unknown
-    activation_id: str = ''
+    status: GameStatus
+    owned: Optional[bool]
+    activation_id: str
+    product_id: str = ""
 
     def as_local_game(self):
         status = self.status if self.status is not None else GameStatus.Unknown
@@ -72,9 +73,13 @@ class UbisoftGame(object):
         passed_id = self.space_id if self.space_id else self.launch_id
         return Game(passed_id, self.name, [], LicenseInfo(LicenseType.SinglePurchase))
 
+
+def get_game_status_key(game: UbisoftGame) -> str:
+    return game.install_id or game.launch_id or game.space_id
+
 @dataclass
-class WatchedProcess(object):
+class WatchedProcess:
     process: psutil.Process
     timeout: float
     type: ProcessType
-    game: UbisoftGame | None
+    game: Optional[UbisoftGame]

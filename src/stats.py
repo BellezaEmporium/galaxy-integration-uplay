@@ -1,6 +1,7 @@
 import dateutil.parser
 import math
 import logging
+from typing import Tuple, Optional
 
 
 logger = logging.getLogger(__name__)
@@ -9,8 +10,11 @@ logger = logging.getLogger(__name__)
 def _normalize_last_played(card):
     iso_datetime = card.get('lastModified', None)
     if iso_datetime:
-        dt = dateutil.parser.parse(iso_datetime)
-        return round(dt.timestamp())
+        try:
+            dt = dateutil.parser.parse(iso_datetime)
+            return round(dt.timestamp())
+        except (TypeError, ValueError, OverflowError):
+            logger.warning('Invalid lastModified value: %r', iso_datetime)
 
 
 def _normalize_playtime(card):
@@ -58,14 +62,14 @@ def _get_playtime_heuristics(time_stats):
         cards = [time_stats[0]]
     else:
         for st in time_stats:
-            if st['displayName'].lower() in TOTAL_PLAYTIME_DISPLAYNAMES:
+            if st.get('displayName', '').lower() in TOTAL_PLAYTIME_DISPLAYNAMES:
                 cards = [st]
                 break
         else:
             if len(time_stats) == 2:
                 # for games with separate time tracking for two game modes
-                n1 = time_stats[0]['statName'].lower()
-                n2 = time_stats[1]['statName'].lower()
+                n1 = time_stats[0].get('statName', '').lower()
+                n2 = time_stats[1].get('statName', '').lower()
                 if (('pvp' in n1 and 'pve' in n2) or ('pve' in n1 and 'pvp' in n2)) or \
                     (('solo' in n1 and 'coop' in n2) or ('coop' in n1 and 'solo' in n2)) or \
                     (('single' in n1 and 'multi' in n2) or ('multi' in n1 and 'single' in n2)):
@@ -74,8 +78,10 @@ def _get_playtime_heuristics(time_stats):
             # guessing with indexing based on keywords
             for st in time_stats:
                 st['_weight'] = 0
+                display_name = st.get('displayName', '').lower()
+                stat_name = st.get('statName', '').lower()
                 for sup in ['all', 'total', 'absolute']:
-                    if sup in st['displayName'].lower() or sup in st['statName'].lower():
+                    if sup in display_name or sup in stat_name:
                         st['_weight'] += 1
             time_stats_sorted = sorted(time_stats, key=lambda x: x['_weight'], reverse=True)
             max_weight = time_stats_sorted[0]['_weight']
@@ -96,7 +102,7 @@ def _get_playtime_heuristics(time_stats):
     return time_sum
 
 
-def find_times(statscards: list, game_id: str | None = None) -> tuple[int | None, int | None]:
+def find_times(statscards: list, game_id: Optional[str] = None) -> Tuple[Optional[int], Optional[int]]:
     """
     result[0] - total_playtime in minutes
     result[1] - last_played as timestamp
@@ -105,7 +111,7 @@ def find_times(statscards: list, game_id: str | None = None) -> tuple[int | None
     # hardcoded fix for buggy time in Champions of Anteria
     if game_id == '4b20d5ee-461e-4d27-8c56-e258577c5ed3':
         for card in statscards:
-            if card['statName'] == "TotalDuration" and card['unit'] == 'Hours':
+            if card.get('statName') == "TotalDuration" and card.get('unit') == 'Hours':
                 card['unit'] = 'Miliseconds'
                 break
 
@@ -114,11 +120,13 @@ def find_times(statscards: list, game_id: str | None = None) -> tuple[int | None
 
     time_stats = []
     for card in statscards:
+        if not isinstance(card, dict):
+            continue
         card_last_modified = _normalize_last_played(card)
         if card_last_modified is not None:
             if last_played is None or card_last_modified > last_played:
                 last_played = card_last_modified
-        if card['format'] == 'LongTimespan':
+        if card.get('format') == 'LongTimespan':
             time_stats.append(card)
 
     if time_stats:

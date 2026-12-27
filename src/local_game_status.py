@@ -1,215 +1,184 @@
+import time
 import logging as log
 import re
-import time
-from threading import Lock, Thread
-
-import psutil
 from file_read_backwards import FileReadBackwards
 
-from definitions import UbisoftGame, GameType, GameStatus, ProcessType, WatchedProcess, SYSTEM, System
-from local_helper import get_local_game_path, get_game_installed_status
+from threading import Thread
+
+import psutil as psutil
+from definitions import UbisoftGame, GameType, GameStatus, ProcessType, WatchedProcess, SYSTEM, System, get_game_status_key
+
 from steam import get_steam_game_status
+from local_helper import get_local_game_path, get_game_installed_status
 
 
-_GAME_STARTED_RE = re.compile(r"Game with process id (\d+) has been started")
+class ProcessWatcher(object):
+    def __init__(self):
+        self.watched_processes = []
 
-
-class ProcessWatcher:
-    def __init__(self) -> None:
-        self._lock = Lock()
-        self.watched_processes: list[WatchedProcess] = []
-
-    def watch_process(self, process, game: UbisoftGame | None = None) -> WatchedProcess | None:
+    def watch_process(self, proces, game=None):
         try:
-            watched = WatchedProcess(
-                process=process,
+            process = WatchedProcess(
+                process=proces,
                 timeout=time.time() + 30,
                 type=ProcessType.Game if game else ProcessType.Launcher,
-                game=game,
+                game=game if game else None,
             )
-            with self._lock:
-                self.watched_processes.append(watched)
-            return watched
-        except (psutil.Error, OSError, TypeError, ValueError):
+            self.watched_processes.append(process)
+            return process
+        except:
             return None
 
-    def update_watched_processes_list(self) -> None:
+    def update_watched_processes_list(self):
         try:
-            with self._lock:
-                alive_processes: list[WatchedProcess] = []
-                for proc in self.watched_processes:
-                    if proc.process.is_running():
-                        alive_processes.append(proc)
-                    else:
-                        log.info("Removing %s", proc)
-                self.watched_processes = alive_processes
+            self.watched_processes = [
+                proc for proc in self.watched_processes if proc.process.is_running()
+            ]
         except Exception as e:
-            log.error("Error removing process from watched processes list %r", e)
-
-    def get_watched_processes(self) -> list[WatchedProcess]:
-        with self._lock:
-            return list(self.watched_processes)
+            log.error(f"Error removing process from watched processes list {repr(e)}")
 
 
-class GameStatusNotifier:
-    def __init__(self, process_watcher: ProcessWatcher) -> None:
+class GameStatusNotifier(object):
+    def __init__(self, process_watcher):
         self.process_watcher = process_watcher
-        self.games: dict[str, UbisoftGame] = {}
-        self.statuses: dict[str, GameStatus] = {}
+        self.games = {}
+        self.watchers = {}
+        self.statuses = {}
         self.launcher_log_path: str | None = None
         self._legacy_game_launched = False
-        self._lock = Lock()
 
         if SYSTEM == System.WINDOWS:
             Thread(target=self._process_data, daemon=True).start()
 
-    def update_game(self, game: UbisoftGame) -> None:
-        with self._lock:
-            existing = self.games.get(game.install_id)
-            if existing and game.path == existing.path:
+    def update_game(self, game: UbisoftGame):
+        status_key = get_game_status_key(game)
+        if status_key in self.watchers:
+            if game.path == self.watchers[status_key].path:
                 return
-            self.games[game.install_id] = game
 
-    def _is_process_alive(self, game: UbisoftGame) -> bool:
+        self.games[status_key] = game
+
+    def _is_process_alive(self, game):
         try:
             self.process_watcher.update_watched_processes_list()
-            for process in self.process_watcher.get_watched_processes():
-                if process.type == ProcessType.Game and process.game and process.game.install_id == game.install_id:
-                    return True
+            for process in self.process_watcher.watched_processes:
+                if process.type == ProcessType.Game:
+                    if get_game_status_key(process.game) == get_game_status_key(game):
+                        return True
             return False
         except Exception as e:
-            log.error("Error checking if process is alive %r", e)
+            log.error(f"Error checking if process is alive {repr(e)}")
             return False
 
-    def _get_process_by_path(self, game: UbisoftGame) -> int | None:
-        if not game.path:
-            return None
+    def _get_process_by_path(self, game: UbisoftGame):
+        for p in psutil.process_iter(attrs=['exe'], ad_value=''):
+            if game.path.lower() in p.info['exe'].lower():
+                try:
+                    parent = p.parent()
+                    if parent is not None and parent.exe() == game.path:
+                        return parent.pid
+                    return p.pid
+                except (psutil.AccessDenied, psutil.NoSuchProcess):
+                    pass
 
-        game_path = game.path.lower()
-        for proc in psutil.process_iter(attrs=["exe"], ad_value=""):
-            exe_path = (proc.info.get("exe") or "").lower()
-            if not exe_path or game_path not in exe_path:
-                continue
-
-            try:
-                parent = proc.parent()
-                if parent is not None and parent.exe() == game.path:
-                    return parent.pid
-                return proc.pid
-            except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
-                continue
-
-        return None
-
-    def _handle_legacy_game_log(self, game: UbisoftGame) -> bool:
+    def _handle_legacy_game_log(self, game):
         if self._legacy_game_launched:
             pid = self._get_process_by_path(game)
             if pid:
-                watched = self.process_watcher.watch_process(psutil.Process(pid), game)
-                if watched:
-                    self._legacy_game_launched = False
-                    return True
-            return False
+                self.process_watcher.watch_process(psutil.Process(int(pid)), game)
+                self._legacy_game_launched = False
+                return True
+            else:
+                return False
+        else:
+            # test if Legacy Game is still running
+            return self._is_process_alive(game)
 
-        return self._is_process_alive(game)
-
-    def _read_log_data(self, game: UbisoftGame, log_line: str) -> bool | None:
+    def _read_log_data(self, game, log_line):
         if "disconnected" in log_line:
             return False
-
-        if "has been started with product id" in log_line and f" {game.launch_id} (" in log_line:
-            match = _GAME_STARTED_RE.search(log_line)
+        if "has been started with product id" in log_line and f' {game.launch_id} (' in log_line:
+            match = re.search('Game with process id ([-+]?[0-9]+) has been started', log_line)
             if match:
-                try:
-                    pid = int(match.group(1))
-                    watched = self.process_watcher.watch_process(psutil.Process(pid), game)
-                    return watched is not None
-                except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
-                    return False
+                pid = int(match.group(1))
+                self.process_watcher.watch_process(psutil.Process(pid), game)
+                return True
 
-        if game.type == GameType.Legacy and "Failed to fetch ubiplus game. Missing space id" in log_line:
-            return self._handle_legacy_game_log(game)
+        #  only when clicked PLAY on Legacy game
+        if game.type == GameType.Legacy:
+            if "Failed to fetch ubiplus game. Missing space id" in log_line:
+                return self._handle_legacy_game_log(game)
 
-        return None
+    def _parse_log(self, game, line_list):
+        if line_list:
+            try:
+                line = len(line_list) - 1
+                while line > 0:
+                    game_status = self._read_log_data(game, line_list[line])
+                    if game_status is not None:
+                        return game_status
+                    line = line - 1
+                return False
 
-    def _parse_log(self, game: UbisoftGame, line_list: list[str]) -> bool:
-        if not line_list:
+            except Exception as e:
+                log.error(f"Error parsing launcher log file is game running {repr(e)}")
+                return False
+        else:
             return False
 
+    def _is_game_running(self, game, line_list):
         try:
-            for log_line in reversed(line_list):
-                game_status = self._read_log_data(game, log_line)
-                if game_status is not None:
-                    return game_status
-            return False
+            status_key = get_game_status_key(game)
+            if status_key in self.statuses:
+                if self.statuses[status_key] == GameStatus.Running:
+                    return self._is_process_alive(game)
+                else:
+                    return self._parse_log(game, line_list)
+            else:
+                return False
         except Exception as e:
-            log.error("Error parsing launcher log file is game running %r", e)
-            return False
+            log.error(f"Error in checking is game running {line_list} {game.launch_id} / {repr(e)}")
 
-    def _is_game_running(self, game: UbisoftGame, line_list: list[str]) -> bool:
-        try:
-            current_status = self.statuses.get(game.install_id)
-            if current_status == GameStatus.Running:
-                return self._is_process_alive(game)
-            return self._parse_log(game, line_list)
-        except Exception as e:
-            log.error("Error in checking is game running %s / %r", game.launch_id, e)
-            return False
-
-    def _get_launcher_log_lines(self, number_of_lines: int) -> list[str]:
-        line_list: list[str] = []
-
+    def _get_launcher_log_lines(self, number_of_lines):
+        line_list = []
         if self.launcher_log_path:
             try:
                 with FileReadBackwards(self.launcher_log_path, encoding="utf-8") as fh:
-                    for _ in range(number_of_lines):
-                        line = fh.readline()
-                        if not line:
-                            break
-                        line_list.append(line)
+                    [line_list.append(fh.readline()) for _ in range(number_of_lines)]
             except FileNotFoundError:
                 pass
             except UnicodeDecodeError:
                 log.warning(
-                    "Can't read launcher log at %s, UnicodeDecodeError when reading log lines",
-                    self.launcher_log_path,
-                )
+                    f"Can't read launcher log at {self.launcher_log_path}, UnicodeDecodeError when reading log lines")
             except Exception as e:
                 log.warning(
-                    "Can't read launcher log at %s, unable to read running games statuses: %r",
-                    self.launcher_log_path,
-                    e,
-                )
+                    f"Can't read launcher log at {self.launcher_log_path}, unable to read running games statuses: {repr(e)}")
 
         return line_list[::-1]
 
-    def _get_game_status(self, game: UbisoftGame, line_list: list[str]) -> GameStatus:
+    def _get_game_status(self, game, line_list):
+        status = None
         if game.type == GameType.Steam:
-            return get_steam_game_status(game.path)
+            status = get_steam_game_status(game.path)
+        else:
+            if not game.path:
+                game.path = get_local_game_path(game.special_registry_path, game.launch_id)
 
-        game_path = game.path or get_local_game_path(game.special_registry_path, game.launch_id)
-
-        status = get_game_installed_status(game_path, game.exe, game.special_registry_path)
-        if status == GameStatus.Installed and self._is_game_running(game, line_list):
-            return GameStatus.Running
+            status = get_game_installed_status(game.path, game.exe, game.special_registry_path)
+            if status == GameStatus.Installed:
+                if self._is_game_running(game, line_list):
+                    status = GameStatus.Running
         return status
 
-    def _process_data(self) -> None:
+    def _process_data(self):
+        statuses = self.statuses
         while True:
             line_list = self._get_launcher_log_lines(20)
-
             try:
-                with self._lock:
-                    games_snapshot = list(self.games.items())
-
-                new_statuses: dict[str, GameStatus] = {}
-                for install_id, game in games_snapshot:
-                    new_statuses[install_id] = self._get_game_status(game, line_list)
-
-                with self._lock:
-                    self.statuses.update(new_statuses)
-
+                for status_key, game in list(self.games.items()):
+                    statuses[status_key] = self._get_game_status(game, line_list)
             except Exception as e:
-                log.error("Process data error %r", e)
+                log.error(f"Process data error {repr(e)}")
+            self.statuses = statuses
 
             time.sleep(1)

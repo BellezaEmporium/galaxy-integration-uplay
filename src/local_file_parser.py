@@ -351,6 +351,8 @@ class LocalParser:
             special_registry_path=special_registry_path,
             exe=exe,
             status=status,
+            owned=None,
+            activation_id="",
         )
 
     def parse_games(self, configuration_data: bytes | bytearray):

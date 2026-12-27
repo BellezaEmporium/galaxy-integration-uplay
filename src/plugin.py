@@ -8,12 +8,14 @@ import sys
 import webbrowser
 from yaml import scanner
 from urllib.parse import unquote
+from typing import Any, List, AsyncGenerator, Optional
+
 
 from galaxy.api.consts import Platform
 from galaxy.api.jsonrpc import ApplicationError
 from galaxy.api.errors import InvalidCredentials, AuthenticationRequired, AccessDenied, UnknownError, \
     UnknownBackendResponse
-from galaxy.api.plugin import Any, AsyncGenerator, Plugin, create_and_run_plugin
+from galaxy.api.plugin import Plugin, create_and_run_plugin
 from galaxy.api.types import Authentication, GameTime, NextStep, FriendInfo, GameLibrarySettings, \
     SubscriptionGame, Subscription, SubscriptionDiscovery
 
@@ -22,9 +24,9 @@ from local_client import LocalClient
 from local_file_parser import LocalParser
 from local_game_status import ProcessWatcher, GameStatusNotifier
 from local_helper import get_local_game_path, get_size_at_path
-from definitions import GameStatus, UbisoftGame, GameType, System, SYSTEM
+from definitions import GameStatus, UbisoftGame, GameType, System, SYSTEM, get_game_status_key
 from stats import find_times
-from consts import AUTH_JS, OVERLAY_LOGIN_URL
+from consts import AUTH_JS, OVERLAY_LOGIN_URL, UBISOFT_APPID, UBISOFT_GENOMEID
 from games_collection import GamesCollection
 from version import __version__
 from steam import is_steam_installed
@@ -42,31 +44,25 @@ class UplayPlugin(Plugin):
         self.games_collection = GamesCollection()
         self.process_watcher = ProcessWatcher()
         self.game_status_notifier = GameStatusNotifier(self.process_watcher)
+        self.game_status_notifier.launcher_log_path = self.local_client.launcher_log_path
         self.tick_count = 0
         self.updating_games = False
         self.owned_games_sent = False
         self.parsing_ubiplus_games = False
         self.parsed_local_games = False
         self._last_successful_auth = None
+        self._local_games_by_key = {}
 
     def auth_lost(self):
         self.lost_authentication()
-    
-    def _schedule_background_task(self, coro):
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            coro.close()
-            return None
-        return loop.create_task(coro)
 
     async def authenticate(self, stored_credentials=None):
         """Called when the plugin is started and needs to authenticate the user"""
 
         params = {
             "window_title": "Login | Ubisoft WebAuth",
-            "window_width": 600,
-            "window_height": 690,
+            "window_width": 810,
+            "window_height": 700,
             "start_uri": OVERLAY_LOGIN_URL,
             "end_uri_regex": r"https://galaxy\.auth\.local/ubisoft.*"
         }
@@ -76,12 +72,15 @@ class UplayPlugin(Plugin):
             user_data = await self.client.authorise_with_stored_credentials(stored_credentials)
         except (AccessDenied, AuthenticationRequired):
             raise InvalidCredentials()
-        except Exception:
-            return NextStep("web_session", params, js=AUTH_JS)
-        
+        except Exception as error:
+            log.exception("Stored credential validation failed")
+            raise UnknownError("Unable to validate stored credentials") from error
+
         if not isinstance(user_data, AuthenticationRequired):
             self.local_client.initialize(user_data['userId'])
+            self.game_status_notifier.launcher_log_path = self.local_client.launcher_log_path
             self.client.set_auth_lost_callback(self.auth_lost)
+            self.client.start_keepalive()
             auth = Authentication(user_data.get('userId') or '', user_data.get('username') or '')
             self._last_successful_auth = time.time()
             return auth
@@ -105,7 +104,9 @@ class UplayPlugin(Plugin):
         await self.client.post_sessions()
         self.client._plugin.store_credentials(self.client.get_credentials())
         self.local_client.initialize(user_data["userId"])
+        self.game_status_notifier.launcher_log_path = self.local_client.launcher_log_path
         self.client.set_auth_lost_callback(self.auth_lost)
+        self.client.start_keepalive()
         self._last_successful_auth = time.time()
         return Authentication(user_data["userId"], user_data["username"])
 
@@ -113,27 +114,35 @@ class UplayPlugin(Plugin):
         if not self.client.is_authenticated():
             raise AuthenticationRequired()
 
-        if SYSTEM == System.WINDOWS:
+        log.info("Owned-game import requested")
+        try:
+            await self._parse_entitlements()
+        except Exception as e:
+            log.exception(f"Parsing entitlements failed: {repr(e)}")
+
+        # The local request normally arrives before this one. Reconcile its
+        # staged records now that entitlement/catalog records exist.
+        self._reconcile_staged_local_games()
+        if SYSTEM == System.WINDOWS and self.local_client.is_installed:
             self._parse_local_games()
-            self._parse_local_game_ownership()
+            self._reconcile_staged_local_games()
 
-        try:
-            await self._parse_ubiplus_games()
-        except Exception as e:
-            log.exception(f"Parsing ubiplus games failed: {repr(e)}")
-
-        try:
-            await self._parse_subscription_games()
-        except Exception as e:
-            log.warning(f"Parsing subscriptions failed, most likely account without subscription {repr(e)}")
+        self._reconcile_ownership()
 
         self.owned_games_sent = True
 
         for game in self.games_collection:
             game.considered_for_sending = True
 
-        return [game.as_galaxy_game() for game in self.games_collection
-                if game.owned]
+        owned_games = [game.as_galaxy_game() for game in self.games_collection
+                   if game.owned]
+        log.info("Owned-game import returning %d games", len(owned_games))
+        return owned_games
+
+    def _reconcile_ownership(self):
+        for game in self.games_collection:
+            if game.owned is None:
+                game.owned = False
 
     async def _parse_subscription_games(self):
         """Parse Ubisoft+ subscription games list (vault)"""
@@ -141,18 +150,27 @@ class UplayPlugin(Plugin):
             games_data = await self.client.get_subscription_games()
             if not games_data:
                 return
-            # games_data is a list of product dicts
             parsed = []
             for prod in games_data:
                 try:
                     launch_id = str(prod.get('ubisoftConnectGameId') or prod.get('uplayGameId') or '')
                     if not launch_id:
                         continue
-                    parsed.append(UbisoftGame(space_id='', launch_id=launch_id, install_id=launch_id,
-                                             third_party_id='', name=prod.get('name') or prod.get('title') or 'Unknown',
-                                             path='', type=GameType.New, special_registry_path='', exe='',
-                                             status=GameStatus.Unknown, owned=True,
-                                             activation_id=str(prod.get('id') or '')))
+                    parsed.append(UbisoftGame(
+                                    space_id="",
+                                    launch_id=launch_id,
+                                    install_id=launch_id,
+                                    product_id=str(prod.get("productId") or ""),
+                                    third_party_id="",
+                                    name=prod.get("name") or prod.get("title") or "Unknown",
+                                    path="",
+                                    type=GameType.New,
+                                    special_registry_path="",
+                                    exe="",
+                                    status=GameStatus.Unknown,
+                                    owned=False,
+                                    activation_id=str(prod.get("id") or ""),
+                                ))
                 except Exception as e:
                     log.debug(f"Skip subscription product parse error: {repr(e)}")
             if parsed:
@@ -160,9 +178,8 @@ class UplayPlugin(Plugin):
         except Exception as e:
             log.debug(f"Subscription games parsing failed: {repr(e)}")
 
-    async def _parse_ubiplus_games(self):
-        """Parse owned games list from backend"""
-        BATCH_SIZE = 50  # Ubisoft can only return 50 results per request. Do not overload.
+    async def _parse_entitlements(self):
+        BATCH_SIZE = 50
 
         if not self.parsing_ubiplus_games:
             try:
@@ -171,50 +188,87 @@ class UplayPlugin(Plugin):
                 entitlements_data = data.get('entitlements', [])
                 log.debug(f"Processing {len(entitlements_data)} total entitlements")
                 games = []
-                for game in entitlements_data:
-                    try:
-                        availability = game.get("availability", "")
-                        if availability == "expired":
+                product_ids_by_space_id = {}
+                for entitlement in entitlements_data:
+                        try:
+                            if (
+                                entitlement.get("type") == "game"
+                                and entitlement.get("accessLevel") == "owned"
+                                and entitlement.get("source") != "subscription"
+                                and entitlement.get("availability") == "playable"
+                                and entitlement.get("playable") is True
+                            ):
+                                games.append(entitlement)
+
+                                space_id = entitlement.get("spaceId")
+                                product_id = entitlement.get("productId")
+                                if space_id and product_id is not None:
+                                    product_ids_by_space_id[space_id] = str(product_id)
+
+                        except Exception as error:
+                            log.warning("Error processing entitlement: %r", error)
                             continue
-                        if not game.get("spaceId"):
-                            continue
-                        games.append(game)
-                    except Exception as e:
-                        log.warning(f"Error processing entitlement: {e}")
-                        continue
+
                 log.debug(f"Filtered {len(games)} owned games from {len(entitlements_data)} total entitlements")
-                
+
                 ubiplus_games = []
                 batched_games = [games[i:i + BATCH_SIZE] for i in range(0, len(games), BATCH_SIZE)]
                 log.debug(f"Processing {len(batched_games)} batches of up to {BATCH_SIZE} games each")
-                
+
                 for batch_index, game_batch in enumerate(batched_games):
                     try:
                         space_ids = [game['spaceId'] for game in game_batch if game.get('spaceId')]
                         if not space_ids:
                             log.debug(f"Batch {batch_index + 1}: No valid spaceIds, skipping")
                             continue
-                            
+
                         log.debug(f"Batch {batch_index + 1}/{len(batched_games)}: Requesting {len(space_ids)} games")
                         game_request = await self.client.get_applications(space_ids)
                         game_data = game_request.get('games', [])
                         log.debug(f"Batch {batch_index + 1}: Received {len(game_data)} games from API")
-                        
+
                         for game in game_data:
                             try:
                                 platforms = game.get('platforms', [])
-                                pc_platform_exists = any(
-                                    platform.get('type') == "PC" 
-                                    for platform in platforms 
+                                launch_id = ''
+                                install_id = ''
+
+                                for platform in platforms:
+                                    if not isinstance(platform, dict):
+                                        continue
+                                    if platform.get('type') == 'PC':
+                                        raw_id = (
+                                            platform.get('externalGameId')
+                                            or platform.get('platformGameId')
+                                            or platform.get('uplayGameId')
+                                            or platform.get('gameId')
+                                        )
+                                        if raw_id:
+                                            launch_id = str(raw_id)
+                                            install_id = launch_id
+                                        break
+
+                                pc_platform_exists = bool(launch_id) or any(
+                                    platform.get('type') == 'PC'
+                                    for platform in platforms
                                     if isinstance(platform, dict)
                                 )
+
                                 if pc_platform_exists:
                                     ubiplus_games.append(UbisoftGame(
-                                        space_id=game.get('spaceId', ''),
-                                        launch_id='', install_id='', third_party_id='',
-                                        name=game.get('name', 'Unknown'), path='', type=GameType.New,
-                                        special_registry_path='', exe='',
-                                        status=GameStatus.Unknown, owned=True
+                                        space_id=game.get("spaceId", ""),
+                                        launch_id=launch_id,
+                                        install_id=install_id,
+                                        product_id=product_ids_by_space_id.get(game.get("spaceId"), ""),
+                                        third_party_id="",
+                                        name=game.get("name", "Unknown"),
+                                        path="",
+                                        type=GameType.New,
+                                        special_registry_path="",
+                                        exe="",
+                                        status=GameStatus.Unknown,
+                                        owned=True,
+                                        activation_id="",
                                     ))
                             except Exception as e:
                                 log.warning(f"Error processing game data: {e}")
@@ -224,9 +278,10 @@ class UplayPlugin(Plugin):
                     except Exception as e:
                         log.warning(f"Batch {batch_index + 1}: Error - {repr(e)}")
                         continue
-                
+
                 log.info(f"Parsed {len(ubiplus_games)} PC games from Ubisoft entitlements")
                 self.games_collection.extend(ubiplus_games)
+
             except (KeyError, TypeError) as e:
                 log.error(f"Unknown response from Ubisoft while trying to parse games {repr(e)}")
                 raise UnknownBackendResponse()
@@ -241,45 +296,71 @@ class UplayPlugin(Plugin):
             while self.parsing_ubiplus_games:
                 await asyncio.sleep(0.2)
 
+    @staticmethod
+    def _local_game_key(game):
+        return game.space_id or game.install_id or game.launch_id
+
     def _parse_local_games(self):
-        """Parsing local files should lead to every game having a launch id.
-        A game in the games_collection which doesn't have a launch id probably
-        means that a game was added through the get_entitlements request but its space id
-        was not present in configuration file and we couldn't find a matching launch id for it."""
-        if self.local_client.configurations_accessible():
+        candidates = self.local_client.configuration_candidates()
+        if not candidates:
+            log.debug("No readable Ubisoft local configuration candidates")
+            return
+
+        # Keep local records independently of entitlement import order. Do
+        # not set ownership here: a configuration file is not an entitlement.
+        self._local_games_by_key.clear()
+        enriched_game_ids = set()
+        for configuration_path in candidates:
             try:
-                configuration_data = self.local_client.read_config()
-                if configuration_data is None:
-                    return
-                p = LocalParser()
-                games = []
-                for game in p.parse_games(configuration_data):
-                    games.append(game)
-                self.games_collection.extend(games)
-            except scanner.ScannerError as e:
-                log.error(f"Scanner error while parsing configuration, yaml is probably corrupted {repr(e)}")
+                configuration_data = self.local_client.read_config(configuration_path)
+                if not configuration_data:
+                    log.warning("Ignoring empty or unreadable Ubisoft configuration: %s", configuration_path)
+                    continue
+                games = list(LocalParser().parse_games(configuration_data))
+                log.info("Parsed %d local games from %s", len(games), configuration_path)
+                for game in games:
+                    key = self._local_game_key(game)
+                    if key:
+                        self._local_games_by_key[key] = game
+                enriched_game_ids.update(self.games_collection.enrich_local_games(games, configuration_path))
+            except (scanner.ScannerError, TypeError, ValueError) as error:
+                log.warning("Cannot parse Ubisoft configuration %s: %r", configuration_path, error)
+
+        for game in self.games_collection:
+            game_id = game.space_id or game.launch_id
+            if game_id and game_id not in enriched_game_ids:
+                log.info(
+                    "Remote entitlement has no matching local configuration: name=%r space_id=%s",
+                    game.name, game.space_id)
+
+    def _reconcile_staged_local_games(self):
+        if not self._local_games_by_key:
+            return
+
+        staged_games = list(self._local_games_by_key.values())
+        merged = self.games_collection.enrich_local_games(
+            staged_games, "staged local configuration")
+        log.info("Reconciled %d/%d staged local games with entitlement games",
+                 len(merged), len(staged_games))
 
     def _parse_local_game_ownership(self):
-        if self.local_client.ownership_accessible():
-            ownership_data = self.local_client.read_ownership()
-            if ownership_data is None:
-                return
-            p = LocalParser()
-            ownership_records = p.get_owned_local_games(ownership_data)
-            log.info(f"Ownership Records {ownership_records}")
-            for game in self.games_collection:
-                if game.install_id:
-                    if int(game.install_id) in ownership_records:
-                        game.owned = True
-                if game.launch_id:
-                    if int(game.launch_id) in ownership_records:
-                        game.owned = True
+        for ownership_path in self.local_client.ownership_candidates():
+            ownership_data = self.local_client.read_ownership(ownership_path)
+            if not ownership_data:
+                log.warning("Ignoring empty or unreadable Ubisoft ownership file: %s", ownership_path)
+                continue
+            ownership_records = LocalParser().get_owned_local_games(ownership_data)
+            log.info(
+                "Read %d local ownership records from %s; remote entitlements remain authoritative",
+                len(ownership_records), ownership_path)
 
     def _update_games(self):
         self.updating_games = True
-        self._parse_local_games()
-        self._parse_local_game_ownership()
-        self.updating_games = False
+        try:
+            self._parse_local_games()
+            self._reconcile_staged_local_games()
+        finally:
+            self.updating_games = False
 
     def _update_local_games_status(self):
         cached_statuses = self.cached_game_statuses
@@ -289,35 +370,35 @@ class UplayPlugin(Plugin):
         for game in self.games_collection:
             try:
                 self.game_status_notifier.update_game(game)
-                if game.status != cached_statuses[game.install_id]:
-                    log.info(f"Game {game.name} path changed: updating status from {cached_statuses[game.install_id]} to {game.status}")
+                status_key = get_game_status_key(game)
+                if game.status != cached_statuses[status_key]:
+                    log.info(f"Game {game.name} path changed: updating status from {cached_statuses[status_key]} to {game.status}")
                     self.update_local_game_status(game.as_local_game())
-                    self.cached_game_statuses[game.install_id] = game.status
+                    self.cached_game_statuses[status_key] = game.status
             except KeyError:
                 self.game_status_notifier.update_game(game)
                 ''' If a game wasn't previously in a cache then and it appears with an installed or running status
                  it most likely means that client was just installed '''
                 if game.status in [GameStatus.Installed, GameStatus.Running]:
                     self.update_local_game_status(game.as_local_game())
-                self.cached_game_statuses[game.install_id] = game.status
+                self.cached_game_statuses[get_game_status_key(game)] = game.status
 
     if SYSTEM == System.WINDOWS:
         async def get_local_games(self):
             self._parse_local_games()
 
             local_games = []
-
-            for game in self.games_collection:
-                self.cached_game_statuses[game.launch_id] = game.status
-                if game.status == GameStatus.Installed or game.status == GameStatus.Running:
+            # Import installed games even when Galaxy asks before authentication.
+            # Remote records are enriched later in get_owned_games().
+            for game in self._local_games_by_key.values():
+                self.cached_game_statuses[get_game_status_key(game)] = game.status
+                if game.status in (GameStatus.Installed, GameStatus.Running):
                     local_games.append(game.as_local_game())
-            self._update_local_games_status()
             self.parsed_local_games = True
             return local_games
 
     async def _add_new_games(self, games):
-        await self._parse_ubiplus_games()
-        self._parse_local_game_ownership()
+        await self._parse_entitlements()
         for game in games:
             if game.owned:
                 self.add_game(game.as_galaxy_game())
@@ -336,7 +417,13 @@ class UplayPlugin(Plugin):
             raise AuthenticationRequired()
 
         games_playtime = {}
-        blacklist = json.loads(self.persistent_cache.get('games_without_stats', '{}'))
+        try:
+            blacklist = json.loads(self.persistent_cache.get('games_without_stats', '{}'))
+            if not isinstance(blacklist, dict):
+                blacklist = {}
+        except (TypeError, json.JSONDecodeError):
+            log.warning("Ignoring invalid games_without_stats cache")
+            blacklist = {}
         current_time = int(time.time())
 
         for game_id in game_ids:
@@ -365,7 +452,6 @@ class UplayPlugin(Plugin):
 
                 statscards = response.get('Statscards', None)
                 if statscards is None:
-                    blacklist[game_id] = current_time + 3600 * 24 * 14  # two weeks
                     games_playtime[game_id] = GameTime(game_id, None, None)
                     continue
 
@@ -441,7 +527,6 @@ class UplayPlugin(Plugin):
                     log.warning("Game already installed, launching")
                     return await self.launch_game(game_id)
 
-            # if launch_id is not known, try to launch local client instead
             self.open_uplay_client()
             log.info(
                 f"Did not found game with game_id: {game_id}, proper launch_id and NotInstalled status, launching client.")
@@ -480,33 +565,29 @@ class UplayPlugin(Plugin):
     def refresh_game_statuses(self):
         if not self.local_client.was_user_logged_in:
             return
-
         statuses = self.game_status_notifier.statuses
         new_games = []
-
         for game in self.games_collection:
             try:
-                if statuses[game.install_id] == GameStatus.Installed and game.status in [GameStatus.NotInstalled, GameStatus.Unknown]:
+                status = statuses[get_game_status_key(game)]
+                if status == GameStatus.Installed and game.status in [GameStatus.NotInstalled,
+                                                                                         GameStatus.Unknown]:
                     log.info(f"updating status for {game.name} to installed from not installed")
                     game.status = GameStatus.Installed
                     self.update_local_game_status(game.as_local_game())
-
-                elif statuses[game.install_id] == GameStatus.Installed and game.status == GameStatus.Running:
+                elif status == GameStatus.Installed and game.status == GameStatus.Running:
                     log.info(f"updating status for {game.name} to installed from running")
                     game.status = GameStatus.Installed
                     self.update_local_game_status(game.as_local_game())
-                    self._schedule_background_task(self.prevent_uplay_from_showing())
-
-                elif statuses[game.install_id] == GameStatus.Running and game.status != GameStatus.Running:
+                    asyncio.create_task(self.prevent_uplay_from_showing())
+                elif status == GameStatus.Running and game.status != GameStatus.Running:
                     log.info(f"updating status for {game.name} to running")
                     game.status = GameStatus.Running
                     self.update_local_game_status(game.as_local_game())
-
-                elif statuses[game.install_id] in [GameStatus.NotInstalled, GameStatus.Unknown] and game.status not in [GameStatus.NotInstalled, GameStatus.Unknown]:
+                elif status in [GameStatus.NotInstalled, GameStatus.Unknown] and game.status not in [GameStatus.NotInstalled, GameStatus.Unknown]:
                     log.info(f"updating status for {game.name} to not installed")
                     game.status = GameStatus.NotInstalled
                     self.update_local_game_status(game.as_local_game())
-
             except KeyError:
                 continue
 
@@ -515,32 +596,33 @@ class UplayPlugin(Plugin):
                 new_games.append(game)
 
         if new_games:
-            self._schedule_background_task(self._add_new_games(new_games))
+            asyncio.create_task(self._add_new_games(new_games))
 
     async def get_friends(self):
-        friends = await self.client.get_friends()
+        friends = await self.client.get_friends() or {}
         return [
-            FriendInfo(user_id=friend["pid"], user_name=friend["nameOnPlatform"])
-            for friend in friends["friends"]
+            FriendInfo(user_id=friend['pid'], user_name=friend.get('nameOnPlatform', ''))
+            for friend in friends.get('friends', [])
+            if isinstance(friend, dict) and friend.get('pid')
         ]
 
-    async def get_subscriptions(self) -> list[Subscription]:
+    async def get_subscriptions(self) -> List[Subscription]:
         sub_status = await self.client.get_subscription()
         sub_status = True if sub_status else False
         return [Subscription(subscription_name="Ubisoft+", end_time=None, owned=sub_status,
                              subscription_discovery=SubscriptionDiscovery.AUTOMATIC)]
 
-    async def prepare_subscription_games_context(self, subscription_names: list[str]) -> Any:
+    async def prepare_subscription_games_context(self, subscription_names: List[str]) -> Any:
         data = await self.client.get_subscription_games()
         if data:
             return [SubscriptionGame(game_title=(g.get('name') or 'Unknown'), game_id=str(g.get('ubisoftConnectGameId') or g.get('uplayGameId'))) for g in data if (g.get('ubisoftConnectGameId') or g.get('uplayGameId'))]
-        return None
+        return []
 
-    async def get_subscription_games(self, subscription_name: str, context: Any) -> AsyncGenerator[list[SubscriptionGame], None]:
-        yield context
+    async def get_subscription_games(self, subscription_name: str, context: Any) -> AsyncGenerator[List[SubscriptionGame], None]:
+        yield context or []
 
     if SYSTEM == System.WINDOWS:
-        async def prepare_local_size_context(self, game_ids: list[str]) -> Any:
+        async def prepare_local_size_context(self, game_ids: List[str]) -> Any:
             local_paths = dict()
             for game in self.games_collection:
                 for requested_id in game_ids:
@@ -548,7 +630,7 @@ class UplayPlugin(Plugin):
                         local_paths[requested_id] = get_local_game_path(game.special_registry_path, game.launch_id)
             return local_paths
 
-        async def get_local_size(self, game_id: str, context: Any) -> int | None:
+        async def get_local_size(self, game_id: str, context: Any) -> Optional[int]:
             if game_id in context:
                 return await get_size_at_path(context[game_id])
 
@@ -559,7 +641,6 @@ class UplayPlugin(Plugin):
                 return
             url = "start uplay://"
             subprocess.Popen(url, shell=True)
-            # Uplay tries to get focus a couple of times when being launched
             end_time = time.time() + 15
             while time.time() <= end_time:
                 await self.prevent_uplay_from_showing(kill_attempt=False)
@@ -594,63 +675,58 @@ class UplayPlugin(Plugin):
 
     if SYSTEM == System.WINDOWS:
         async def prepare_game_library_settings_context(self, game_ids):
-            if self.local_client.settings_accessible():
-                library_context = {}
-                settings_data = self.local_client.read_settings()
-                if settings_data is None:
-                    return None
-                parser = LocalParser()
-                favorite_games, hidden_games = parser.get_game_tags(settings_data)
-                for game_id in game_ids:
-                    try:
-                        game = self.games_collection[game_id]
-                    except KeyError:
-                        continue
-                    library_context[game_id] = {'favorite': game.launch_id in favorite_games,
-                                                'hidden': game.launch_id in hidden_games}
-                return library_context
-            return None
+            favorite_games = set()
+            hidden_games = set()
+            for settings_path in self.local_client.settings_candidates():
+                settings_data = self.local_client.read_settings(settings_path)
+                if not settings_data:
+                    log.warning("Ignoring empty or unreadable Ubisoft settings file: %s", settings_path)
+                    continue
+                favorites, hidden = LocalParser().get_game_tags(settings_data)
+                favorite_games.update(favorites)
+                hidden_games.update(hidden)
+
+            if not favorite_games and not hidden_games:
+                return None
+
+            library_context = {}
+            for game_id in game_ids:
+                try:
+                    game = self.games_collection[game_id]
+                except KeyError:
+                    continue
+                library_context[game_id] = {'favorite': game.launch_id in favorite_games,
+                                            'hidden': game.launch_id in hidden_games}
+            return library_context
 
         async def get_game_library_settings(self, game_id, context):
             log.debug(f"Context {context}")
             if not context:
-                # Unable to retrieve context
                 return GameLibrarySettings(game_id, None, None)
             game_library_settings = context.get(game_id)
             if game_library_settings is None:
-                # Able to retrieve context but game is not in its values -> It doesnt have any tags or hidden status set
                 return GameLibrarySettings(game_id, [], False)
             return GameLibrarySettings(game_id, ['favorite'] if game_library_settings['favorite'] else [],
                                        game_library_settings['hidden'])
 
     def reset_tick_count(self):
-        # Resetting tick count ensures that certain operations performed on tick will be made with a known delay.
         self.tick_count = 0
 
     def tick(self):
-        if SYSTEM != System.WINDOWS:
-            return
-
-        self.tick_count += 1
-
-        if self.tick_count % 1 == 0:
-            self.refresh_game_statuses()
-
-        if self.tick_count % 5 == 0:
-            if self.local_client.launcher_log_path is None:
-                self.game_status_notifier.launcher_log_path = None
-
-        if self.tick_count % 9 == 0:
-            self._update_local_games_status()
-
-        if self.local_client.ownership_changed() and not self.updating_games:
-            log.info("Ownership file has been changed or created. Reparsing.")
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                self._update_games()
-            else:
-                loop.run_in_executor(None, self._update_games)
+        loop = asyncio.get_event_loop()
+        if SYSTEM == System.WINDOWS:
+            self.tick_count += 1
+            if self.tick_count % 1 == 0:
+                self.refresh_game_statuses()
+            if self.tick_count % 5 == 0:
+                self.game_status_notifier.launcher_log_path = self.local_client.launcher_log_path
+            if self.tick_count % 9 == 0:
+                self._update_local_games_status()
+                if self.local_client.ownership_changed():
+                    if not self.updating_games:
+                        log.info('Ownership file has been changed or created. Reparsing.')
+                        loop.run_in_executor(None, self._update_games)
+        return
 
     async def shutdown(self):
         log.info("Plugin shutdown.")

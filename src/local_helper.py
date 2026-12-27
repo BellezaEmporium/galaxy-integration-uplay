@@ -7,12 +7,21 @@ from consts import UBISOFT_REGISTRY_LAUNCHER_INSTALLS
 
 if SYSTEM == System.WINDOWS:
     import winreg
-
-_REG_FLAGS = winreg.KEY_READ | winreg.KEY_WOW64_32KEY
+    _REG_FLAGS = (
+        winreg.KEY_READ | winreg.KEY_WOW64_32KEY,
+        winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+    )
+else:
+    _REG_FLAGS = ()
 
 def _get_registry_value_from_path(top_key, registry_path, key):
-    with winreg.OpenKey(top_key, registry_path, 0, _REG_FLAGS) as winkey:
-        return winreg.QueryValueEx(winkey, key)[0]
+    for flags in _REG_FLAGS:
+        try:
+            with winreg.OpenKey(top_key, registry_path, 0, flags) as winkey:
+                return winreg.QueryValueEx(winkey, key)[0]
+        except OSError:
+            continue
+    raise OSError(f"Registry value not found: {registry_path}\\{key}")
 
 
 def _return_local_game_path_from_special_registry(special_registry_path):
@@ -31,16 +40,15 @@ def _return_local_game_path_from_special_registry(special_registry_path):
 
 def _return_local_game_path(launch_id):
     installs_path = UBISOFT_REGISTRY_LAUNCHER_INSTALLS
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, installs_path, 0, _REG_FLAGS):
-            try:
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{installs_path}\\{launch_id}", 0, _REG_FLAGS) as lkey:
+    for flags in _REG_FLAGS:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, installs_path, 0, flags):
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{installs_path}\\{launch_id}", 0, flags) as lkey:
                     game_path, _ = winreg.QueryValueEx(lkey, "InstallDir")
                     return os.path.normcase(os.path.normpath(game_path))
-            except OSError:
-                return ""
-    except WindowsError:
-        return ""
+        except OSError:
+            continue
+    return ""
 
 
 def get_local_game_path(special_registry_path, launch_id):
@@ -51,6 +59,9 @@ def get_local_game_path(special_registry_path, launch_id):
 
 
 async def get_size_at_path(start_path):
+    if not start_path or not os.path.isdir(start_path):
+        return 0
+
     total_size = 0
     for dirpath, _, filenames in os.walk(start_path):
         for f in filenames:
@@ -82,7 +93,7 @@ def get_game_installed_status(path, exe=None, special_registry_path=None):
     try:
         if path and os.access(path, os.F_OK):
             status = _read_status_from_state_file(path)
-            if status == GameStatus.NotInstalled and exe and special_registry_path:
+            if status == GameStatus.NotInstalled and exe:
                 if _is_file_at_path(path, exe):
                     status = GameStatus.Installed
     except Exception as e:

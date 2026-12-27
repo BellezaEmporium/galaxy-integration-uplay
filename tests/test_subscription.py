@@ -1,5 +1,5 @@
 import pytest
-from unittest.mock import AsyncMock
+from .async_mock import AsyncMock
 from galaxy.api.types import Subscription, SubscriptionGame, SubscriptionDiscovery
 from galaxy.api.errors import BackendError
 
@@ -90,7 +90,7 @@ async def test_subscription_games_context_not_owned(authenticated_plugin):
 
     sub_games_list = await authenticated_plugin.prepare_subscription_games_context(['Uplay+'])
 
-    assert sub_games_list is None
+    assert sub_games_list == []
 
 
 @pytest.mark.asyncio

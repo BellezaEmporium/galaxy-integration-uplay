@@ -136,6 +136,16 @@ def test_lastplayed_from_iso_none():
     assert _normalize_last_played({'lastModified': None}) == None
 
 
+def test_malformed_cards_do_not_prevent_valid_playtime_import():
+    cards = [
+        {'format': 'LongTimespan', 'value': 'not-a-number', 'unit': 'Seconds', 'lastModified': 'not-a-date'},
+        {'format': 'LongTimespan', 'value': '120', 'unit': 'Seconds'},
+        None,
+    ]
+
+    assert find_times(cards) == (2, None)
+
+
 def test_gametimes_two_modes_with_last_times_hours():
     """Two modes with time in Minutes"""
     t1 = 2434
