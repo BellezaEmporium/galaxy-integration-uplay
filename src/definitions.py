@@ -12,7 +12,6 @@ class System(Enum):
     MACOS = 2
     LINUX = 3
 
-
 if sys.platform == 'win32':
     SYSTEM = System.WINDOWS
 elif sys.platform == 'darwin':

@@ -1,6 +1,5 @@
-import time
+import time, re
 import logging as log
-import re
 from file_read_backwards import FileReadBackwards
 
 from threading import Thread
