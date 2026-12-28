@@ -24,7 +24,7 @@ if sys.platform == 'win32':
 
 elif sys.platform == 'darwin':
     DIST_DIR = os.path.realpath(os.path.expanduser("~/Library/Application Support/GOG.com/Galaxy/plugins/installed"))
-    PLATFORM = "macosx_10_13_x86_64"  # @see https://github.com/FriendsOfGalaxy/galaxy-integrations-updater/blob/master/scripts.py
+    PLATFORM = "macosx_13_0_universal2"  # https://github.com/FriendsOfGalaxy/buildtools/commit/dfbe66295322e544b6cbf5c0b69fa4bb3a5da61b
     PYTHON_EXE = "python"
 
 
