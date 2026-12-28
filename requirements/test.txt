@@ -2,3 +2,4 @@ pytest
 pytest-flakes
 pytest-asyncio
 pytest-mock
+cryptography

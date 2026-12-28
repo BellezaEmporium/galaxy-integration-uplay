@@ -47,6 +47,9 @@ class HttpClient:
                 error.request_info.method, str(error.request_info.url)
             )
             raise AccessDenied("Access denied")
+        elif error.status == 400 and error.request_info.url.path.endswith("/profiles/sessions"):
+            # Ubisoft rejects malformed or outdated tickets this way
+            raise AuthenticationRequired("Session refused")
 
     def _apply_request_headers(self, kwargs):
         """Apply and merge request headers."""

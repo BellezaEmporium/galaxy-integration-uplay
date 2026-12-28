@@ -61,6 +61,7 @@ class UbisoftGame:
     owned: Optional[bool]
     activation_id: str
     product_id: str = ""
+    considered_for_sending: bool = False
 
     def as_local_game(self):
         status = self.status if self.status is not None else GameStatus.Unknown

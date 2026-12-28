@@ -101,7 +101,10 @@ class GameStatusNotifier(object):
             match = re.search('Game with process id ([-+]?[0-9]+) has been started', log_line)
             if match:
                 pid = int(match.group(1))
-                self.process_watcher.watch_process(psutil.Process(pid), game)
+                try:
+                    self.process_watcher.watch_process(psutil.Process(pid), game)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    return False  # the log mentions a game that has been closed since
                 return True
 
         #  only when clicked PLAY on Legacy game

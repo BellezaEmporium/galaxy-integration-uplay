@@ -1,6 +1,20 @@
 import logging as log
 from definitions import GameStatus, UbisoftGame
 
+
+def _name_key(name):
+    """Compare names without case, spacing, punctuation or trademark signs"""
+    return ''.join(c for c in name.casefold() if c.isalnum())
+
+
+def _is_local_only(game):
+    return bool((game.install_id or game.launch_id)
+                and not (game.space_id or game.product_id or game.activation_id))
+
+
+def _is_catalog_only(game):
+    return bool(game.space_id and not (game.install_id or game.launch_id))
+
 class GamesCollection(list):
 
     def get_local_games(self):
@@ -13,7 +27,7 @@ class GamesCollection(list):
     def append(self, _):
         raise AssertionError('Method not available. Use extend')
 
-    def _find_existing_game_entry(self, game: UbisoftGame):
+    def find(self, game: UbisoftGame):
         for existing in self:
             matching_product_id = game.product_id and game.product_id == existing.product_id
             matching_game_id = any((
@@ -36,10 +50,22 @@ class GamesCollection(list):
                     )
                     continue
                 return existing
+        return self._find_by_name(game)
+
+    def _find_by_name(self, game: UbisoftGame):
+        """Older games have no space id locally and no PC id in the catalog: only the name links them"""
+        if game.name == "Unknown":
+            return None
+        for existing in self:
+            if ((_is_local_only(game) and _is_catalog_only(existing))
+                    or (_is_catalog_only(game) and _is_local_only(existing))):
+                key = _name_key(game.name)
+                if key and _name_key(existing.name) == key:
+                    return existing
         return None
 
     def _extend_existing_game_entry(self, game: UbisoftGame) -> bool:
-        existing = self._find_existing_game_entry(game)
+        existing = self.find(game)
         if existing is None:
             return False
 
@@ -102,7 +128,7 @@ class GamesCollection(list):
         for game in games:
             if self._extend_existing_game_entry(game):
                 log.info("Enriched remote game from local configuration: %s", source_path)
-                existing = self._find_existing_game_entry(game)
+                existing = self.find(game)
                 if existing is not None:
                     enriched_game_ids.add(existing.space_id or existing.launch_id)
             else:
@@ -125,7 +151,10 @@ class GamesCollection(list):
                 (game.install_id and game.install_id in launches)
             )
 
-            if not already_known:
+            # A known id is not enough: two space ids may share the same PC game id
+            already_known = already_known or self._find_by_name(game) is not None
+
+            if not already_known or not self._extend_existing_game_entry(game):
                 if game.name == "Unknown":
                     log.debug(f"Skipping unnamed game {game.space_id}/{game.launch_id}")
                     continue
@@ -134,15 +163,13 @@ class GamesCollection(list):
                 if game.launch_id:  launches.add(game.launch_id)
                 log.info(f"Adding {game.name} [{game.space_id} / {game.launch_id}/{game.install_id}]")
                 super().append(game)
-            else:
-                self._extend_existing_game_entry(game)
 
     def __getitem__(self, key):
         if type(key) == int:
             return super().__getitem__(key)
         elif type(key) == str:
             for i in self:
-                if key in (i.launch_id, i.space_id):
+                if key in (i.launch_id, i.space_id, i.install_id):
                     return i
             raise KeyError(f'No game with id: {key}')
         else:

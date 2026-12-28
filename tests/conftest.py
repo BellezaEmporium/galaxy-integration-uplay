@@ -48,6 +48,8 @@ class NewGame(object):
 def local_client():
     mock = MagicMock()
     mock.was_user_logged_in = False
+    # open() accepts a MagicMock as file descriptor 1: the background thread would close stdout
+    mock.launcher_log_path = None
     mock.ownership_accessible.return_value = False
     mock.configurations_accessible.return_value = False
     return mock

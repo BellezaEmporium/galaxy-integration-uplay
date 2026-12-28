@@ -6,7 +6,6 @@ import multiprocessing
 import subprocess
 import sys
 import webbrowser
-from yaml import scanner
 from urllib.parse import unquote
 from typing import Any, List, AsyncGenerator, Optional
 
@@ -26,13 +25,17 @@ from local_game_status import ProcessWatcher, GameStatusNotifier
 from local_helper import get_local_game_path, get_size_at_path
 from definitions import GameStatus, UbisoftGame, GameType, System, SYSTEM, get_game_status_key
 from stats import find_times
-from consts import AUTH_JS, OVERLAY_LOGIN_URL, UBISOFT_APPID, UBISOFT_GENOMEID
+from consts import AUTH_JS, OVERLAY_LOGIN_URL
 from games_collection import GamesCollection
 from version import __version__
 from steam import is_steam_installed
 
 if SYSTEM == System.WINDOWS:
     import ctypes
+
+
+# The catalog no longer always returns "name"
+CATALOG_NAME_FIELDS = ("name", "title", "gameName", "displayName", "productName", "localizedName")
 
 
 class UplayPlugin(Plugin):
@@ -52,6 +55,7 @@ class UplayPlugin(Plugin):
         self.parsed_local_games = False
         self._last_successful_auth = None
         self._local_games_by_key = {}
+        self._refresh_task = None
 
     def auth_lost(self):
         self.lost_authentication()
@@ -72,6 +76,10 @@ class UplayPlugin(Plugin):
             user_data = await self.client.authorise_with_stored_credentials(stored_credentials)
         except (AccessDenied, AuthenticationRequired):
             raise InvalidCredentials()
+        except ApplicationError:
+            # Ubisoft is unreachable: the credentials may still be valid, keep them
+            log.exception("Stored credentials could not be validated")
+            raise
         except Exception as error:
             log.exception("Stored credential validation failed")
             raise UnknownError("Unable to validate stored credentials") from error
@@ -115,10 +123,17 @@ class UplayPlugin(Plugin):
             raise AuthenticationRequired()
 
         log.info("Owned-game import requested")
+        already_imported = any(game.owned for game in self.games_collection)
+        # Local configurations provide the names the catalog does not send
+        if SYSTEM == System.WINDOWS and self.local_client.is_installed and not self._local_games_by_key:
+            self._parse_local_games()
         try:
             await self._parse_entitlements()
         except Exception as e:
             log.exception(f"Parsing entitlements failed: {repr(e)}")
+            if not already_imported:
+                # Returning an empty or partial list would remove the user's games
+                raise
 
         # The local request normally arrives before this one. Reconcile its
         # staged records now that entitlement/catalog records exist.
@@ -126,13 +141,16 @@ class UplayPlugin(Plugin):
         if SYSTEM == System.WINDOWS and self.local_client.is_installed:
             self._parse_local_games()
             self._reconcile_staged_local_games()
+            self._parse_local_game_ownership()
+            self._adopt_installed_local_games()
 
         self._reconcile_ownership()
 
         self.owned_games_sent = True
 
         for game in self.games_collection:
-            game.considered_for_sending = True
+            if game.owned:
+                game.considered_for_sending = True
 
         owned_games = [game.as_galaxy_game() for game in self.games_collection
                    if game.owned]
@@ -178,6 +196,20 @@ class UplayPlugin(Plugin):
         except Exception as e:
             log.debug(f"Subscription games parsing failed: {repr(e)}")
 
+    def _game_name(self, catalog_game, entitlements):
+        """Name from the catalog, then from the local configuration, then from the entitlement."""
+        space_id = catalog_game.get("spaceId")
+        local_game = self._local_games_by_key.get(space_id)
+        entitlement = next((e for e in entitlements if e.get("spaceId") == space_id), {})
+        for name in (*(catalog_game.get(field) for field in CATALOG_NAME_FIELDS),
+                     local_game.name if local_game else None,
+                     *(entitlement.get(field) for field in CATALOG_NAME_FIELDS)):
+            if isinstance(name, str) and name.strip():
+                return name
+        log.warning("No name for space_id=%s, catalog fields: %s, entitlement fields: %s",
+                    space_id, sorted(catalog_game), sorted(entitlement))
+        return "Unknown"
+
     async def _parse_entitlements(self):
         BATCH_SIZE = 50
 
@@ -196,7 +228,7 @@ class UplayPlugin(Plugin):
                                 and entitlement.get("accessLevel") == "owned"
                                 and entitlement.get("source") != "subscription"
                                 and entitlement.get("availability") == "playable"
-                                and entitlement.get("playable") is True
+                                and entitlement.get("playable") is not False
                             ):
                                 games.append(entitlement)
 
@@ -215,6 +247,7 @@ class UplayPlugin(Plugin):
                 batched_games = [games[i:i + BATCH_SIZE] for i in range(0, len(games), BATCH_SIZE)]
                 log.debug(f"Processing {len(batched_games)} batches of up to {BATCH_SIZE} games each")
 
+                failed_batches = 0
                 for batch_index, game_batch in enumerate(batched_games):
                     try:
                         space_ids = [game['spaceId'] for game in game_batch if game.get('spaceId')]
@@ -261,7 +294,7 @@ class UplayPlugin(Plugin):
                                         install_id=install_id,
                                         product_id=product_ids_by_space_id.get(game.get("spaceId"), ""),
                                         third_party_id="",
-                                        name=game.get("name", "Unknown"),
+                                        name=self._game_name(game, game_batch),
                                         path="",
                                         type=GameType.New,
                                         special_registry_path="",
@@ -272,24 +305,23 @@ class UplayPlugin(Plugin):
                                     ))
                             except Exception as e:
                                 log.warning(f"Error processing game data: {e}")
-                    except TypeError as e:
-                        log.warning(f"Batch {batch_index + 1}: TypeError - {e}")
-                        continue
                     except Exception as e:
                         log.warning(f"Batch {batch_index + 1}: Error - {repr(e)}")
+                        failed_batches += 1
                         continue
+
+                if batched_games and failed_batches == len(batched_games):
+                    raise UnknownBackendResponse()
 
                 log.info(f"Parsed {len(ubiplus_games)} PC games from Ubisoft entitlements")
                 self.games_collection.extend(ubiplus_games)
 
-            except (KeyError, TypeError) as e:
+            except (AttributeError, KeyError, TypeError) as e:
                 log.error(f"Unknown response from Ubisoft while trying to parse games {repr(e)}")
                 raise UnknownBackendResponse()
             except ApplicationError as e:
                 log.error(f"Encountered exception while parsing Ubisoft games {repr(e)}")
                 raise e
-            except Exception as e:
-                log.error(f"Encountered exception while parsing Ubisoft games {repr(e)}")
             finally:
                 self.parsing_ubiplus_games = False
         else:
@@ -300,6 +332,11 @@ class UplayPlugin(Plugin):
     def _local_game_key(game):
         return game.space_id or game.install_id or game.launch_id
 
+    @staticmethod
+    def _galaxy_id(game):
+        """The id sent to Galaxy, see UbisoftGame.as_local_game()"""
+        return game.space_id or game.launch_id
+
     def _parse_local_games(self):
         candidates = self.local_client.configuration_candidates()
         if not candidates:
@@ -308,7 +345,7 @@ class UplayPlugin(Plugin):
 
         # Keep local records independently of entitlement import order. Do
         # not set ownership here: a configuration file is not an entitlement.
-        self._local_games_by_key.clear()
+        local_games_by_key = {}
         enriched_game_ids = set()
         for configuration_path in candidates:
             try:
@@ -321,10 +358,12 @@ class UplayPlugin(Plugin):
                 for game in games:
                     key = self._local_game_key(game)
                     if key:
-                        self._local_games_by_key[key] = game
+                        # Candidates are sorted, the most trustworthy comes first
+                        local_games_by_key.setdefault(key, game)
                 enriched_game_ids.update(self.games_collection.enrich_local_games(games, configuration_path))
-            except (scanner.ScannerError, TypeError, ValueError) as error:
-                log.warning("Cannot parse Ubisoft configuration %s: %r", configuration_path, error)
+            except Exception as error:
+                log.exception("Cannot parse Ubisoft configuration %s: %r", configuration_path, error)
+        self._local_games_by_key = local_games_by_key
 
         for game in self.games_collection:
             game_id = game.space_id or game.launch_id
@@ -344,21 +383,51 @@ class UplayPlugin(Plugin):
                  len(merged), len(staged_games))
 
     def _parse_local_game_ownership(self):
+        """Import the owned games that Ubisoft's entitlements cannot describe.
+
+        Entitlements are looked up by space id and remain authoritative for every
+        game that has one. Older games have none: the ownership file is the only
+        proof that the user owns them."""
         for ownership_path in self.local_client.ownership_candidates():
             ownership_data = self.local_client.read_ownership(ownership_path)
             if not ownership_data:
                 log.warning("Ignoring empty or unreadable Ubisoft ownership file: %s", ownership_path)
                 continue
-            ownership_records = LocalParser().get_owned_local_games(ownership_data)
-            log.info(
-                "Read %d local ownership records from %s; remote entitlements remain authoritative",
-                len(ownership_records), ownership_path)
+
+            ownership_records = {str(record) for record in LocalParser().get_owned_local_games(ownership_data)}
+            legacy_games = []
+            for game in self._local_games_by_key.values():
+                if not game.space_id and ownership_records & {game.install_id, game.launch_id}:
+                    game.owned = True
+                    legacy_games.append(game)
+            self.games_collection.extend(legacy_games)
+            log.info("Read %d ownership records from %s, %d of them are games without space id",
+                     len(ownership_records), ownership_path, len(legacy_games))
+            return
+
+    def _adopt_installed_local_games(self):
+        """Track installed games that are not owned (e.g. Ubisoft+) so that they can be launched.
+
+        They stay out of the owned games."""
+        for game in list(self._local_games_by_key.values()):
+            if self.games_collection.find(game):
+                continue
+            if game.status not in (GameStatus.Installed, GameStatus.Running):
+                # Let the background thread notice a later installation
+                self.game_status_notifier.update_game(game)
+                game.status = self.game_status_notifier.statuses.get(get_game_status_key(game), game.status)
+            if game.status in (GameStatus.Installed, GameStatus.Running):
+                if game.owned is None:
+                    game.owned = False
+                self.games_collection.extend([game])
 
     def _update_games(self):
         self.updating_games = True
         try:
             self._parse_local_games()
             self._reconcile_staged_local_games()
+            self._parse_local_game_ownership()
+            self._adopt_installed_local_games()
         finally:
             self.updating_games = False
 
@@ -367,10 +436,12 @@ class UplayPlugin(Plugin):
         if cached_statuses is None:
             return
 
+        self._adopt_installed_local_games()
+
         for game in self.games_collection:
             try:
                 self.game_status_notifier.update_game(game)
-                status_key = get_game_status_key(game)
+                status_key = self._galaxy_id(game)
                 if game.status != cached_statuses[status_key]:
                     log.info(f"Game {game.name} path changed: updating status from {cached_statuses[status_key]} to {game.status}")
                     self.update_local_game_status(game.as_local_game())
@@ -381,7 +452,7 @@ class UplayPlugin(Plugin):
                  it most likely means that client was just installed '''
                 if game.status in [GameStatus.Installed, GameStatus.Running]:
                     self.update_local_game_status(game.as_local_game())
-                self.cached_game_statuses[get_game_status_key(game)] = game.status
+                self.cached_game_statuses[self._galaxy_id(game)] = game.status
 
     if SYSTEM == System.WINDOWS:
         async def get_local_games(self):
@@ -390,15 +461,30 @@ class UplayPlugin(Plugin):
             local_games = []
             # Import installed games even when Galaxy asks before authentication.
             # Remote records are enriched later in get_owned_games().
-            for game in self._local_games_by_key.values():
-                self.cached_game_statuses[get_game_status_key(game)] = game.status
+            for local_game in self._local_games_by_key.values():
+                # Report the id Galaxy knows when the owned game is already there
+                game = self.games_collection.find(local_game) or local_game
+                self.cached_game_statuses[self._galaxy_id(game)] = game.status
                 if game.status in (GameStatus.Installed, GameStatus.Running):
                     local_games.append(game.as_local_game())
             self.parsed_local_games = True
             return local_games
 
+    async def _refresh_library(self):
+        """Re-read the local files, then look for games bought in the meantime.
+
+        refresh_game_statuses() sends the new owned games to Galaxy."""
+        await asyncio.get_running_loop().run_in_executor(None, self._update_games)
+        if not self.owned_games_sent or not self.client.is_authenticated():
+            return
+        try:
+            await self._parse_entitlements()
+        except Exception as e:
+            log.warning(f"Could not refresh the entitlements: {repr(e)}")
+        else:
+            self._reconcile_staged_local_games()
+
     async def _add_new_games(self, games):
-        await self._parse_entitlements()
         for game in games:
             if game.owned:
                 self.add_game(game.as_galaxy_game())
@@ -591,7 +677,7 @@ class UplayPlugin(Plugin):
             except KeyError:
                 continue
 
-            if self.owned_games_sent and not game.considered_for_sending:
+            if self.owned_games_sent and game.owned and not game.considered_for_sending:
                 game.considered_for_sending = True
                 new_games.append(game)
 
@@ -677,16 +763,18 @@ class UplayPlugin(Plugin):
         async def prepare_game_library_settings_context(self, game_ids):
             favorite_games = set()
             hidden_games = set()
+            settings_found = False
             for settings_path in self.local_client.settings_candidates():
                 settings_data = self.local_client.read_settings(settings_path)
                 if not settings_data:
                     log.warning("Ignoring empty or unreadable Ubisoft settings file: %s", settings_path)
                     continue
+                settings_found = True
                 favorites, hidden = LocalParser().get_game_tags(settings_data)
                 favorite_games.update(favorites)
                 hidden_games.update(hidden)
 
-            if not favorite_games and not hidden_games:
+            if not settings_found:
                 return None
 
             library_context = {}
@@ -713,7 +801,6 @@ class UplayPlugin(Plugin):
         self.tick_count = 0
 
     def tick(self):
-        loop = asyncio.get_event_loop()
         if SYSTEM == System.WINDOWS:
             self.tick_count += 1
             if self.tick_count % 1 == 0:
@@ -722,10 +809,11 @@ class UplayPlugin(Plugin):
                 self.game_status_notifier.launcher_log_path = self.local_client.launcher_log_path
             if self.tick_count % 9 == 0:
                 self._update_local_games_status()
-                if self.local_client.ownership_changed():
-                    if not self.updating_games:
-                        log.info('Ownership file has been changed or created. Reparsing.')
-                        loop.run_in_executor(None, self._update_games)
+                # Checked in this order so that a change is not missed during an update
+                if not self.updating_games:
+                    if self.local_client.ownership_changed():
+                        log.info('Ubisoft cache files have been changed or created. Reparsing.')
+                        self._refresh_task = asyncio.create_task(self._refresh_library())
         return
 
     async def shutdown(self):

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import logging as log
 from galaxy.http import create_tcp_connector, create_client_session
@@ -232,12 +232,16 @@ class BackendClient:
             return
         except Exception as e:
             log.debug(f"Ticket refresh failed: {e}")
+            ticket_error = e
 
         if self.refresh_token:
             await self._refresh_via_post(use_remember_me=True)
             await self._refresh_via_post(use_remember_me=False)
-        else:
+        elif isinstance(ticket_error, (AuthenticationRequired, AccessDenied)):
             raise AuthenticationRequired("No refresh token available")
+        else:
+            # Network or server error: it says nothing about the credentials
+            raise ticket_error
 
     async def _try_session_refresh(self, method='put'):
         """Try to refresh via session endpoint."""
@@ -286,17 +290,14 @@ class BackendClient:
         self._update_session_headers()
 
     def _parse_expiration(self, expiration_str):
-        """Parse expiration timestamp."""
+        """Parse the expiration date, which Ubisoft sends in UTC."""
         try:
-            exp = expiration_str[:26] + 'Z'
-            for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
-                try:
-                    return int(datetime.strptime(exp, fmt).timestamp())
-                except ValueError:
-                    continue
-        except Exception:
-            pass
-        return int(time.time()) + 3600
+            expiration = dateutil.parser.parse(expiration_str)
+        except (TypeError, ValueError, OverflowError):
+            return int(time.time()) + 3600
+        if expiration.tzinfo is None:
+            expiration = expiration.replace(tzinfo=timezone.utc)
+        return int(expiration.timestamp())
 
     async def _handle_auth_response(self, response):
         """Handle full authorization response with time calculation."""
@@ -338,21 +339,30 @@ class BackendClient:
         return creds
 
     async def authorise_with_stored_credentials(self, credentials):
-        """Authorize using stored credentials."""
+        """Authorize using stored credentials.
+
+        Only a refusal from Ubisoft raises AuthenticationRequired or AccessDenied.
+        Any other error is passed on, so that a network failure at startup does
+        not make Galaxy forget the user."""
+        # _refresh_auth below owns this refresh. Refreshing here as well
+        # causes POST(remember-me), PUT(session), and profile calls to
+        # overlap during plugin startup.
         try:
-            # _refresh_auth below owns this refresh. Refreshing here as well
-            # causes POST(remember-me), PUT(session), and profile calls to
-            # overlap during plugin startup.
             await self.restore_credentials(credentials, refresh_remember_me=False)
-            await self._refresh_auth()
-            user_data = await self.get_user_data()
-            if not user_data or not user_data.get('userId'):
-                raise AuthenticationRequired("Could not validate stored credentials")
-            self._plugin.store_credentials(self.get_credentials())
-            return user_data
+        except (KeyError, TypeError) as e:
+            raise AuthenticationRequired("Stored credentials are incomplete") from e
+        await self._refresh_auth()
+        try:
+            await self.get_user_data()
+        except (AuthenticationRequired, AccessDenied):
+            raise
         except Exception as e:
-            log.error(f"Error validating stored credentials: {e}")
-            raise AuthenticationRequired()
+            # The session has just been refreshed: the stored identity is enough
+            log.warning(f"Error fetching user data: {e}")
+        if not self.user_id:
+            raise AuthenticationRequired("Could not validate stored credentials")
+        self._plugin.store_credentials(self.get_credentials())
+        return {"userId": self.user_id, "username": self.user_name or ""}
 
     async def authorise_with_overlay(self, session_data: dict) -> dict:
         username = session_data.get('nameOnPlatform') or session_data.get('username', '')
@@ -399,6 +409,12 @@ class BackendClient:
                     try:
                         await self._refresh_auth()
                         log.info("Preemptive token refresh successful")
+                    except (AuthenticationRequired, AccessDenied) as e:
+                        log.error(f"The Ubisoft session is lost: {e}")
+                        self.token = None
+                        if self._auth_lost_callback:
+                            self._auth_lost_callback()
+                        return
                     except Exception as e:
                         log.warning(f"Preemptive refresh failed: {e}")
 
@@ -419,22 +435,17 @@ class BackendClient:
 
     async def get_user_data(self):
         """Get user data from Ubisoft API."""
-        try:
-            await self.ensure_app_id_header()
-            headers = self._build_headers(include_auth=True, extra={
-                'Content-Type': 'application/json',
-                'Ubi-RequestedPlatformType': 'uplay',
-                'Origin': 'https://connect.cdn.ubisoft.com',
-            })
+        await self.ensure_app_id_header()
+        headers = self._build_headers(include_auth=True, extra={
+            'Content-Type': 'application/json',
+            'Ubi-RequestedPlatformType': 'uplay',
+            'Origin': 'https://connect.cdn.ubisoft.com',
+        })
 
-            user_data = await self._do_request('get', UBI_PROFILE_URL, add_to_headers=headers)
-            if user_data:
-                self.user_id = user_data.get('userId')
-                self.user_name = user_data.get('username') or user_data.get('nameOnPlatform')
-                return user_data
-        except Exception as e:
-            log.error(f"Error fetching user data: {e}")
-        return None
+        user_data = await self._do_request('get', UBI_PROFILE_URL, add_to_headers=headers) or {}
+        self.user_id = user_data.get('userId') or self.user_id
+        self.user_name = user_data.get('username') or user_data.get('nameOnPlatform') or self.user_name
+        return user_data
 
     async def get_friends(self):
         return await self._do_request('get', 'https://api-ubiservices.ubi.com/v2/profiles/me/friends')

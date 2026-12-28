@@ -1,5 +1,5 @@
 import logging as log
-import math
+from collections.abc import Iterator
 from typing import Any
 
 import yaml
@@ -8,6 +8,7 @@ from local_helper import get_local_game_path, get_game_installed_status
 from steam import get_steam_game_status
 from consts import UBISOFT_CONFIGURATIONS_BLACKLISTED_NAMES
 from definitions import UbisoftGame, GameType, GameStatus
+from protobuf_lite import LENGTH_DELIMITED, VARINT, ProtobufError, iter_fields, read_varint
 
 _MIN_YAML_SIZE = 64
 
@@ -18,239 +19,76 @@ class LocalParser:
         self.settings_raw: bytes | bytearray | None = None
 
     @staticmethod
-    def _convert_data(data: int) -> int:
-        if data > 256 * 256:
-            data = data - (128 * 256 * math.ceil(data / (256 * 256)))
-            data = data - (128 * math.ceil(data / 256))
-        elif data > 256:
-            data = data - (128 * math.ceil(data / 256))
-        return data
+    def _decode_game_id(data: bytes | bytearray) -> str:
+        value, _ = read_varint(data, 0, len(data))
+        return str(value)
 
-    def _decode_game_id(self, data: bytes | bytearray | list[int], rec_size: int) -> str:
-        i = 0
-        multiplier = 1
-        game_id = 0
+    @staticmethod
+    def _iter_records(data: bytes | bytearray, description: str) -> Iterator[dict[int, Any]]:
+        """Yield the records of a cache file as {field number: first value}.
 
-        while i < rec_size:
-            game_id += data[i] * multiplier
-            multiplier *= 256
-            i += 1
+        Both the configuration and the ownership file are a protobuf message
+        made of repeated records:
 
-        return str(self._convert_data(game_id))
+            message Record {
+                uint32 install_id = 1;
+                uint32 launch_id = 2;
+                bytes yaml = 3;  // configuration only
+            }
 
-    def _parse_configuration_header(
-        self, header: bytes | bytearray, second_eight: bool = False
-    ) -> tuple[int, int, int, int]:
+        Whatever was read before a corrupted byte is kept."""
         try:
-            offset = 1
-            multiplier = 1
-            record_size = 0
-            tmp_size = 0
+            for number, wire, value in iter_fields(data):
+                if number != 1 or wire != LENGTH_DELIMITED:
+                    continue
+                record: dict[int, Any] = {}
+                for field, field_wire, field_value in iter_fields(value):
+                    if field_wire in (VARINT, LENGTH_DELIMITED):
+                        record.setdefault(field, field_value)
+                yield record
+        except ProtobufError as e:
+            log.error("The Ubisoft %s file looks corrupted, keeping what could be read: %s", description, e)
 
-            if second_eight:
-                while header[offset] != 0x08 or (
-                    header[offset] == 0x08 and header[offset + 1] == 0x08
-                ):
-                    record_size += header[offset] * multiplier
-                    multiplier *= 256
-                    offset += 1
-                    tmp_size += 1
-            else:
-                while header[offset] != 0x08 or record_size == 0:
-                    record_size += header[offset] * multiplier
-                    multiplier *= 256
-                    offset += 1
-                    tmp_size += 1
-
-            record_size = self._convert_data(record_size)
-
-            offset += 1
-
-            multiplier = 1
-            launch_id = 0
-            while header[offset] != 0x10 or header[offset + 1] == 0x10:
-                launch_id += header[offset] * multiplier
-                multiplier *= 256
-                offset += 1
-
-            launch_id = self._convert_data(launch_id)
-
-            offset += 1
-
-            multiplier = 1
-            launch_id_2 = 0
-            while header[offset] != 0x1A or (
-                header[offset] == 0x1A and header[offset + 1] == 0x1A
-            ):
-                launch_id_2 += header[offset] * multiplier
-                multiplier *= 256
-                offset += 1
-
-            launch_id_2 = self._convert_data(launch_id_2)
-
-            if record_size - offset < 128 <= record_size:
-                tmp_size -= 1
-                record_size += 1
-
-            return record_size - offset, launch_id, launch_id_2, offset + tmp_size + 1
-
-        except (IndexError, TypeError, ValueError):
-            return 0, 0, 0, 10
-
-    def _parse_ownership_header(
-        self, header: bytes | bytearray
-    ) -> tuple[int | None, int | None, int | None]:
-        try:
-            offset = 1
-            multiplier = 1
-            record_size = 0
-            tmp_size = 0
-
-            if header[offset - 1] != 0x0A:
-                return None, None, None
-
-            while header[offset] != 0x08 or record_size == 0:
-                record_size += header[offset] * multiplier
-                multiplier *= 256
-                offset += 1
-                tmp_size += 1
-
-            record_size = self._convert_data(record_size)
-
-            offset += 1
-
-            multiplier = 1
-            launch_id = 0
-            while header[offset] != 0x10 or header[offset + 1] == 0x10:
-                launch_id += header[offset] * multiplier
-                multiplier *= 256
-                offset += 1
-
-            launch_id = self._convert_data(launch_id)
-
-            offset += 1
-
-            multiplier = 1
-            launch_id_2 = 0
-            while header[offset] != 0x22:
-                launch_id_2 += header[offset] * multiplier
-                multiplier *= 256
-                offset += 1
-
-            launch_id_2 = self._convert_data(launch_id_2)
-            return launch_id, launch_id_2, record_size + tmp_size + 1
-
-        except (IndexError, TypeError, ValueError):
-            return None, None, None
-
-    def _parse_configuration(self) -> dict[int, dict[str, int]]:
-        configuration_content = self.configuration_raw
-        global_offset = 0
-        records: dict[int, dict[str, int]] = {}
-
-        if configuration_content:
-            try:
-                while global_offset < len(configuration_content):
-                    data = configuration_content[global_offset:]
-                    object_size, install_id, launch_id, header_size = self._parse_configuration_header(data)
-
-                    launch_id = install_id if launch_id == 0 or launch_id == install_id else launch_id
-
-                    if object_size > _MIN_YAML_SIZE:
-                        records[install_id] = {
-                            "size": object_size,
-                            "offset": global_offset + header_size,
-                            "install_id": install_id,
-                            "launch_id": launch_id,
-                        }
-
-                    global_offset_tmp = global_offset
-                    global_offset += object_size + header_size
-
-                    if (
-                        global_offset < len(configuration_content)
-                        and configuration_content[global_offset] != 0x0A
-                    ):
-                        object_size, _, _, header_size = self._parse_configuration_header(data, True)
-                        global_offset = global_offset_tmp + object_size + header_size
-
-            except (IndexError, TypeError, ValueError):
-                log.exception(
-                    "parse_configuration failed with exception. Possibly 'configuration' file corrupted"
+    def _parse_configuration(self) -> dict[int, tuple[int, bytes]]:
+        """Return {install_id: (launch_id, yaml)}."""
+        records: dict[int, tuple[int, bytes]] = {}
+        for record in self._iter_records(self.configuration_raw or b"", "configuration"):
+            install_id, launch_id, content = record.get(1), record.get(2), record.get(3)
+            if not isinstance(install_id, int) or not isinstance(content, (bytes, bytearray)):
+                continue
+            if len(content) > _MIN_YAML_SIZE:
+                records[install_id] = (
+                    launch_id if isinstance(launch_id, int) and launch_id else install_id,
+                    bytes(content),
                 )
-
         return records
 
     def _parse_ownership(self) -> list[int]:
-        ownership_content = self.ownership_raw
-        global_offset = 0x108
         records: list[int] = []
-
-        if ownership_content is None:
-            return []
-
-        try:
-            while global_offset < len(ownership_content):
-                data = ownership_content[global_offset:]
-                launch_id, launch_id_2, record_size = self._parse_ownership_header(data)
-
-                if not launch_id:
-                    break
-
-                records.append(launch_id)
-                if launch_id_2 != launch_id:
-                    records.append(launch_id_2)
-
-                if record_size is None:
-                    break
-
-                global_offset += record_size
-
-        except (IndexError, TypeError, ValueError):
-            log.exception("parse_ownership failed with exception. Possibly 'ownership' file corrupted")
-            return []
-
+        for record in self._iter_records(self.ownership_raw or b"", "ownership"):
+            for product_id in (record.get(1), record.get(2)):
+                if isinstance(product_id, int) and product_id and product_id not in records[-2:]:
+                    records.append(product_id)
         return records
 
     def _parse_user_settings(self) -> tuple[set[str], set[str]]:
-        global_offset = 1
         fav: set[str] = set()
         hidden: set[str] = set()
-        data = self.settings_raw
-
-        if data is not None and len(data) > global_offset and data[global_offset] != 0:
-            buffer = int(data[global_offset])
-            fav_records = data[global_offset + 1:global_offset + buffer + 1]
-        else:
-            fav_records = []
-
-        global_offset = len(fav_records) + 3
-        if data is not None and len(data) > global_offset and data[global_offset] != 0:
-            buffer = int(data[global_offset])
-            hidden_records = data[global_offset + 1:global_offset + buffer + 1]
-        else:
-            hidden_records = []
-
-        pos = 0
-        while pos + 3 <= len(fav_records):
-            rec_size = fav_records[pos + 1] - 1
-            if rec_size < 0 or pos + 3 + rec_size > len(fav_records):
-                break
-            rec_data = fav_records[pos + 3:pos + 3 + rec_size]
-            fav.add(self._decode_game_id(rec_data, rec_size))
-            pos += rec_size + 3
-
-        pos = 0
-        while pos + 3 <= len(hidden_records):
-            rec_size = hidden_records[pos + 1] - 1
-            if rec_size < 0 or pos + 3 + rec_size > len(hidden_records):
-                break
-            rec_data = hidden_records[pos + 3:pos + 3 + rec_size]
-            hidden.add(self._decode_game_id(rec_data, rec_size))
-            pos += rec_size + 3
-
+        try:
+            for number, wire, section in iter_fields(self.settings_raw or b""):
+                if wire != LENGTH_DELIMITED or number not in (1, 2):
+                    continue
+                target = fav if number == 1 else hidden
+                for _, entry_wire, entry in iter_fields(section):
+                    if entry_wire != LENGTH_DELIMITED:
+                        continue
+                    for _, id_wire, value in iter_fields(entry):
+                        if id_wire == VARINT:
+                            target.add(str(value))
+        except ProtobufError as e:
+            log.warning("Unreadable Ubisoft settings file: %s", e)
         return fav, hidden
-
+    
     def _get_game_name_from_yaml(self, game_yaml: dict[str, Any]) -> str:
         root = game_yaml.get("root", {})
         game_name = root.get("name", "")
@@ -358,30 +196,18 @@ class LocalParser:
     def parse_games(self, configuration_data: bytes | bytearray):
         self.configuration_raw = configuration_data
 
-        configuration_records = self._parse_configuration()
-        for game in configuration_records.values():
-            if not game["size"]:
+        for install_id, (launch_id, content) in self._parse_configuration().items():
+            stream = content.decode("utf-8", errors="ignore")
+            if "start_game" not in stream:
                 continue
 
-            stream = self.configuration_raw[
-                game["offset"]: game["offset"] + game["size"]
-            ].decode("utf-8", errors="ignore")
-
-            if not stream or "start_game" not in stream:
-                continue
-
+            # One unexpected entry must not hide all the games that follow it
             try:
                 yaml_object = yaml.safe_load(stream.replace("\t", " "))
-            except yaml.YAMLError:
-                log.exception(
-                    "Failed to parse YAML for install_id=%s launch_id=%s",
-                    game["install_id"],
-                    game["launch_id"],
-                )
-                continue
-
-            if isinstance(yaml_object, dict) and "root" in yaml_object:
-                yield self._parse_game(yaml_object, game["install_id"], game["launch_id"])
+                if isinstance(yaml_object, dict) and "root" in yaml_object:
+                    yield self._parse_game(yaml_object, install_id, launch_id)
+            except Exception:
+                log.exception("Failed to parse the configuration of install_id=%s launch_id=%s", install_id, launch_id)
 
     def get_owned_local_games(self, ownership_data: bytes | bytearray) -> list[int]:
         self.ownership_raw = ownership_data

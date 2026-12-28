@@ -4,17 +4,26 @@ from consts import UBISOFT_REGISTRY_LAUNCHER, APPDATA_PATH, UBISOFT_WOW6432_REGI
 import os
 import logging as log
 
+from vdat import VdatError, decrypt_vdat, is_vdat_path
+
 if SYSTEM == System.WINDOWS:
     import winreg
     import ctypes
 
+# Legacy ownership files start with a signature block. The payload of the
+# encrypted `.vdat` files (Ubisoft Connect 13423+) does not have it.
+OWNERSHIP_SIGNATURE_SIZE = 0x108
+
 
 class LocalClient(object):
     def __init__(self):
-        self.last_modification_times = None
+        self._watched_files = {}
         self.configurations_path = None
+        self.configurations_paths = []
         self.ownership_path = None
+        self.ownership_paths = []
         self.settings_path = None
+        self.settings_paths = []
         self.launcher_log_path = None
         self.user_id = None
         self._is_installed = None
@@ -52,11 +61,28 @@ class LocalClient(object):
             log.warning(f'file not found [{e}]')
             return None
 
+    def _read_cache(self, filepath):
+        """Return the plaintext content of a cache file, or None if it cannot be used."""
+        data = self.read_file(filepath)
+        if not data or not is_vdat_path(filepath):
+            return data
+        # Trust the extension: an unknown envelope must never reach the
+        # plaintext parsers.
+        try:
+            return decrypt_vdat(data)
+        except VdatError as e:
+            log.error('Cannot decrypt Ubisoft cache file %s: %s', filepath, e)
+            return None
+
     def read_config(self, filepath=None):
-        return self.read_file(filepath or self.configurations_path)
+        return self._read_cache(filepath or self.configurations_path)
 
     def read_ownership(self, filepath=None):
-        return self.read_file(filepath or self.ownership_path)
+        filepath = filepath or self.ownership_path
+        data = self._read_cache(filepath)
+        if data and not is_vdat_path(filepath):
+            return data[OWNERSHIP_SIGNATURE_SIZE:]
+        return data
 
     def read_settings(self, filepath=None):
         return self.read_file(filepath or self.settings_path)
@@ -66,13 +92,13 @@ class LocalClient(object):
         return [path for path in dict.fromkeys(paths) if path and os.path.isfile(path) and os.access(path, os.R_OK)]
 
     def configuration_candidates(self):
-        return self._readable_candidates(getattr(self, 'configurations_paths', []))
+        return self._readable_candidates(self.configurations_paths)
 
     def ownership_candidates(self):
-        return self._readable_candidates(getattr(self, 'ownership_paths', []))
+        return self._readable_candidates(self.ownership_paths)
 
     def settings_candidates(self):
-        return self._readable_candidates(getattr(self, 'settings_paths', []))
+        return self._readable_candidates(self.settings_paths)
 
     @property
     def is_installed(self):
@@ -105,6 +131,22 @@ class LocalClient(object):
             pass
         return False, ''
 
+    @staticmethod
+    def _split_cache_paths(install_path, folder, name):
+        roots = [os.path.join(root, "cache", folder) for root in (APPDATA_PATH, install_path)]
+        encrypted = [os.path.join(root, f"{name}.vdat") for root in roots]
+        legacy = [os.path.join(root, name) for root in roots]
+        return encrypted, legacy
+
+    @classmethod
+    def _cache_paths(cls, install_path, folder, name):
+        """Every possible location of a cache file, most trustworthy first.
+
+        Ubisoft Connect 13423+ writes encrypted `.vdat` files. An older plaintext
+        file may survive the upgrade, so it always comes after both `.vdat` paths."""
+        encrypted, legacy = cls._split_cache_paths(install_path, folder, name)
+        return encrypted + legacy
+
     def refresh(self):
         if SYSTEM == System.MACOS:
             return
@@ -114,24 +156,18 @@ class LocalClient(object):
             if not self._is_installed:
                 log.info('Local client installed')
                 self._is_installed = True
-            self.configurations_paths = [
-                os.path.join(APPDATA_PATH, "cache", "configuration", "configurations"),
-                os.path.join(path, "cache", "configuration", "configurations"),
-            ]
+            self.configurations_paths = self._cache_paths(path, "configuration", "configurations")
             self.configurations_path = next(iter(self.configuration_candidates()), None)
             log.info('Found %d readable local configuration candidate(s)', len(self.configuration_candidates()))
             # This file is only present in the launcher install path found in registry
             self.launcher_log_path = os.path.join(path, "logs", "launcher_log.txt")
             if self.user_id is not None:
-                self.ownership_paths = [
-                    os.path.join(APPDATA_PATH, "cache", "ownership", self.user_id),
-                    os.path.join(path, "cache", "ownership", self.user_id),
-                ]
+                self.ownership_paths = self._cache_paths(path, "ownership", self.user_id)
                 self.ownership_path = next(iter(self.ownership_candidates()), None)
-                self.settings_paths = [
-                    os.path.join(APPDATA_PATH, "cache", "settings", self.user_id),
-                    os.path.join(path, "cache", "settings", self.user_id),
-                ]
+                # The layout of `settings/<user_id>.vdat` is not known yet. Once it
+                # exists the plaintext file is outdated and must not be imported.
+                encrypted, legacy = self._split_cache_paths(path, "settings", self.user_id)
+                self.settings_paths = [] if self._readable_candidates(encrypted) else legacy
                 self.settings_path = next(iter(self.settings_candidates()), None)
         else:
             if self._is_installed:
@@ -146,25 +182,23 @@ class LocalClient(object):
             self.launcher_log_path = None
 
     def ownership_changed(self):
-        path = self.ownership_path
-        if path is None:
+        """Tell whether a watched cache file appeared, moved or was rewritten."""
+        if not self.ownership_candidates():
+            # The client may have been installed, or the user logged in, meanwhile
             self.refresh()
-            if self._is_installed and self.user_id is not None:
-                log.warning('Ownership file path is None, uplay client might not be installed')
-            return False
-        try:
-            stat = os.stat(path)
-        except TypeError:
-            log.warning('Undecided Ownership file path, uplay client might not be installed')
-            self.refresh()
-        except FileNotFoundError:
-            log.warning(f'Ownership file at {path} path not present, user never logged in to uplay client.')
-            self.refresh()
-        except Exception as e:
-            log.exception(f'Stating {path} has failed: {str(e)}')
-            self.refresh()
-        else:
-            if stat.st_mtime != self.last_modification_times:
-                self.last_modification_times = stat.st_mtime
-                return True
-        return False
+
+        self.ownership_path = next(iter(self.ownership_candidates()), None)
+        self.configurations_path = next(iter(self.configuration_candidates()), None)
+
+        watched_files = {}
+        for path in (self.ownership_path, self.configurations_path):
+            if path is None:
+                continue
+            try:
+                watched_files[path] = os.stat(path).st_mtime
+            except OSError as e:
+                log.warning('Cannot stat %s: %r', path, e)
+
+        changed = bool(watched_files) and watched_files != self._watched_files
+        self._watched_files = watched_files
+        return changed
