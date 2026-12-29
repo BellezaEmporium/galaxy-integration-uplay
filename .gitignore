@@ -22,4 +22,4 @@ requirements/dev.txt
 # distribution packages
 uplay_v*.zip
 windows.zip
-mac.zip
+macos_*.zip
