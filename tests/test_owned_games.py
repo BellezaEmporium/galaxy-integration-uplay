@@ -165,5 +165,4 @@ async def test_legacy_game_linked_to_entitlement(create_authenticated_plugin, ba
     assert len(uplay_plugin.games_collection) == 1
     assert uplay_plugin.games_collection[0].install_id == "legacy-app-id"
     assert uplay_plugin.games_collection[0].launch_id == "catalog-launch-id"
-    assert "launcher_id=catalog-launch-id" in caplog.text
     assert "Adding EXAMPLE GAME!" not in caplog.text

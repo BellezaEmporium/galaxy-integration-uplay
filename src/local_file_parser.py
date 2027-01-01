@@ -162,8 +162,6 @@ class LocalParser:
             log.info("Origin game found %s", game_yaml)
         else:
             special_registry_path, exe = self._get_registry_properties_from_yaml(game_yaml)
-            if not special_registry_path:
-                log.info("Unable to read registry path for game %s", launch_id_str)
 
             path = get_local_game_path(special_registry_path, launch_id_str)
             if path:
@@ -172,11 +170,6 @@ class LocalParser:
                 path = str(path) if path is not None else ""
 
         game_name = self._get_game_name_from_yaml(game_yaml)
-
-        log.info(
-            "Parsed game from configuration %s, %s, %s, %s",
-            space_id, install_id_str, game_name, launch_id_str
-        )
 
         return UbisoftGame(
             space_id=space_id,

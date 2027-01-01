@@ -141,19 +141,8 @@ class GamesCollection(list):
         for game in games:
             if self._extend_existing_game_entry(game):
                 existing = self.find(game)
-                log.info(
-                    "Enriched remote game from local configuration: name=%r space_id=%s launcher_id=%s source=%s",
-                    existing.name if existing else game.name,
-                    existing.space_id if existing else None,
-                    existing.launch_id if existing else None,
-                    source_path,
-                )
                 if existing is not None:
                     enriched_game_ids.add(existing.space_id or existing.launch_id)
-            else:
-                log.info(
-                    "Local configuration has no matching entitlement: name=%r ids=%s/%s source=%s",
-                    game.name, game.launch_id, game.install_id, source_path)
         return enriched_game_ids
 
     def extend(self, games) -> None:

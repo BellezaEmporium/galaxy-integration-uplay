@@ -29,6 +29,9 @@ class BackendClientMock(AsyncMock):
     def is_authenticated(self):
         return True
 
+    def start_keepalive(self):
+        pass
+
     async def authorise_with_stored_credentials(self, credentials):
         return await self.get_user_data()
 

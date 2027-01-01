@@ -2,7 +2,7 @@ import os
 import sys
 import json
 import tempfile
-from shutil import rmtree, which, copytree
+from shutil import rmtree, copytree
 
 from invoke.tasks import task
 from galaxy.tools import zip_folder_to_file

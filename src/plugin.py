@@ -139,8 +139,6 @@ class UplayPlugin(Plugin):
         # staged records now that entitlement/catalog records exist.
         self._reconcile_staged_local_games()
         if SYSTEM == System.WINDOWS and self.local_client.is_installed:
-            self._parse_local_games()
-            self._reconcile_staged_local_games()
             self._parse_local_game_ownership()
             self._adopt_installed_local_games()
 

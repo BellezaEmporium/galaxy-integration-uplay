@@ -156,7 +156,9 @@ class LocalClient(object):
             if not self._is_installed:
                 log.info('Local client installed')
                 self._is_installed = True
-            self.configurations_paths = self._cache_paths(path, "configuration", "configurations")
+            # Do not make additional work if the new structure is already existing.
+            encrypted, legacy = self._split_cache_paths(path, "configuration", "configurations")
+            self.configurations_paths = self._readable_candidates(encrypted) or legacy
             self.configurations_path = next(iter(self.configuration_candidates()), None)
             log.info('Found %d readable local configuration candidate(s)', len(self.configuration_candidates()))
             # This file is only present in the launcher install path found in registry
