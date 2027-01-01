@@ -66,6 +66,34 @@ def test_extend_fills_missing_product_id():
     assert games[0].product_id == 'product-id'
 
 
+@pytest.mark.parametrize('catalog_first', [True, False])
+def test_link_legacy_game_id_to_catalog(catalog_first):
+    catalog_game = make_game(
+        space_id='catalog-space-id',
+        launch_id='catalog-launch-id',
+        install_id='catalog-launch-id',
+        name='Example game',
+    )
+    legacy_game = make_game(
+        space_id='',
+        launch_id='legacy-app-id',
+        install_id='legacy-app-id',
+        name='EXAMPLE GAME!',
+        type=GameType.Legacy,
+    )
+    games = GamesCollection()
+    ordered_games = (
+        [catalog_game, legacy_game] if catalog_first
+        else [legacy_game, catalog_game]
+    )
+    games.extend(ordered_games)
+
+    assert len(games) == 1
+    assert games[0].space_id == 'catalog-space-id'
+    assert games[0].launch_id == 'catalog-launch-id'
+    assert games[0].install_id == 'legacy-app-id'
+
+
 def test_append_raises_an_error():
     with pytest.raises(AssertionError):
         GamesCollection().append(make_game())

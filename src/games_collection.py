@@ -12,8 +12,8 @@ def _is_local_only(game):
                 and not (game.space_id or game.product_id or game.activation_id))
 
 
-def _is_catalog_only(game):
-    return bool(game.space_id and not (game.install_id or game.launch_id))
+def _is_catalog_game(game):
+    return bool(game.space_id)
 
 class GamesCollection(list):
 
@@ -53,12 +53,12 @@ class GamesCollection(list):
         return self._find_by_name(game)
 
     def _find_by_name(self, game: UbisoftGame):
-        """Older games have no space id locally and no PC id in the catalog: only the name links them"""
+        """Link legacy local records to catalog records by normalized name."""
         if game.name == "Unknown":
             return None
         for existing in self:
-            if ((_is_local_only(game) and _is_catalog_only(existing))
-                    or (_is_catalog_only(game) and _is_local_only(existing))):
+            if ((_is_local_only(game) and _is_catalog_game(existing))
+                    or (_is_catalog_game(game) and _is_local_only(existing))):
                 key = _name_key(game.name)
                 if key and _name_key(existing.name) == key:
                     return existing
@@ -77,7 +77,20 @@ class GamesCollection(list):
                     existing.name, game.space_id, existing.launch_id, existing.install_id,
                     game.launch_id, game.install_id)
 
-        if (game.install_id and game.launch_id
+        incoming_legacy = _is_local_only(game) and bool(existing.space_id)
+        existing_legacy = _is_local_only(existing) and bool(game.space_id)
+
+        if incoming_legacy:
+            if game.install_id:
+                existing.install_id = game.install_id
+            if game.launch_id and not existing.launch_id:
+                existing.launch_id = game.launch_id
+        elif existing_legacy:
+            if game.launch_id:
+                existing.launch_id = game.launch_id
+            if game.install_id and not existing.install_id:
+                existing.install_id = game.install_id
+        elif (game.install_id and game.launch_id
                 and game.install_id != game.launch_id
                 and existing.install_id == existing.launch_id):
             log.debug(f"Updating ids for {existing.name}: launch={game.launch_id} install={game.install_id}")
@@ -127,8 +140,14 @@ class GamesCollection(list):
         enriched_game_ids = set()
         for game in games:
             if self._extend_existing_game_entry(game):
-                log.info("Enriched remote game from local configuration: %s", source_path)
                 existing = self.find(game)
+                log.info(
+                    "Enriched remote game from local configuration: name=%r space_id=%s launcher_id=%s source=%s",
+                    existing.name if existing else game.name,
+                    existing.space_id if existing else None,
+                    existing.launch_id if existing else None,
+                    source_path,
+                )
                 if existing is not None:
                     enriched_game_ids.add(existing.space_id or existing.launch_id)
             else:
@@ -161,7 +180,10 @@ class GamesCollection(list):
                 if game.space_id:   spaces.add(game.space_id)
                 if game.install_id: installs.add(game.install_id)
                 if game.launch_id:  launches.add(game.launch_id)
-                log.info(f"Adding {game.name} [{game.space_id} / {game.launch_id}/{game.install_id}]")
+                log.debug(
+                    "Adding %s [space_id=%s launcher_id=%s install_id=%s]",
+                    game.name, game.space_id, game.launch_id, game.install_id,
+                )
                 super().append(game)
 
     def __getitem__(self, key):

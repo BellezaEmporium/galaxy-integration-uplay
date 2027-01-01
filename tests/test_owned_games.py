@@ -116,3 +116,54 @@ async def test_owned_games_with_null_meta_in_viewer_ubiplus_games_response(authe
     result = await authenticated_plugin.get_owned_games()
 
     assert result == expected_result
+
+
+@pytest.mark.asyncio
+async def test_legacy_game_linked_to_entitlement(create_authenticated_plugin, backend_client, caplog):
+    uplay_plugin = await create_authenticated_plugin()
+    caplog.set_level("INFO")
+    uplay_plugin.local_client.is_installed = False
+    legacy_game = UbisoftGame(
+        space_id='',
+        launch_id='legacy-app-id',
+        install_id='legacy-app-id',
+        third_party_id='',
+        name='Example game',
+        path='',
+        type=GameType.Legacy,
+        special_registry_path='',
+        exe='',
+        status=GameStatus.NotInstalled,
+        owned=None,
+        activation_id='',
+    )
+    uplay_plugin._local_games_by_key = {legacy_game.install_id: legacy_game}
+    backend_client.get_entitlements = AsyncMock(return_value={
+        "entitlements": [{
+            "spaceId": "catalog-space-id",
+            "accessLevel": "owned",
+            "type": "game",
+            "availability": "playable",
+        }]
+    })
+    backend_client.get_applications = AsyncMock(return_value={
+        "games": [{
+            "spaceId": "catalog-space-id",
+            "name": "EXAMPLE GAME!",
+            "platforms": [{"type": "PC", "externalGameId": "catalog-launch-id"}],
+        }]
+    })
+
+    result = await uplay_plugin.get_owned_games()
+
+    assert result == [Game(
+        "catalog-space-id",
+        "EXAMPLE GAME!",
+        [],
+        LicenseInfo(LicenseType.SinglePurchase),
+    )]
+    assert len(uplay_plugin.games_collection) == 1
+    assert uplay_plugin.games_collection[0].install_id == "legacy-app-id"
+    assert uplay_plugin.games_collection[0].launch_id == "catalog-launch-id"
+    assert "launcher_id=catalog-launch-id" in caplog.text
+    assert "Adding EXAMPLE GAME!" not in caplog.text

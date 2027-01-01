@@ -1,13 +1,17 @@
 {
-    "tag_name": "0.61.0",
+    "tag_name": "0.62.0",
     "assets": [
         {
-            "browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-uplay/releases/download/0.61.0/windows.zip",
+            "browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-uplay/releases/download/0.62.0/windows.zip",
             "name": "windows.zip"
         },
         {
-            "browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-uplay/releases/download/0.61.0/mac.zip",
-            "name": "mac.zip"
+            "browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-uplay/releases/download/0.62.0/macos_silicon.zip",
+            "name": "macos_silicon.zip"
+        },
+        {
+            "browser_download_url": "https://github.com/BellezaEmporium/galaxy-integration-uplay/releases/download/0.62.0/macos_classic.zip",
+            "name": "macos_classic.zip"
         }
     ]
 }
