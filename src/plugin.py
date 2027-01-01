@@ -333,7 +333,7 @@ class UplayPlugin(Plugin):
     @staticmethod
     def _galaxy_id(game):
         """The id sent to Galaxy, see UbisoftGame.as_local_game()"""
-        return game.space_id or game.launch_id
+        return game.galaxy_id
 
     def _parse_local_games(self):
         candidates = self.local_client.configuration_candidates()
