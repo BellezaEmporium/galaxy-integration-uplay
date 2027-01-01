@@ -6,6 +6,14 @@ import psutil as psutil
 
 from galaxy.api.types import LocalGameState, LocalGame, Game, LicenseInfo, LicenseType
 
+# GOG's database has no usable entry for these space ids
+WRONG_SPACE_IDS = frozenset({
+    "d5af62ba-2ffe-40a3-977a-43dc494b8e23",  # Splinter Cell
+    "3008f7f0-250e-44d8-b35c-b30dc21a39c0",  # The Settlers Online
+    "c2294cd6-bd01-4f19-81e9-4e5d32cb763a",  # For Honor
+    "f1b3ed7c-774c-4662-8110-f0293305f2e8",  # Heroes of Might & Magic II
+})
+
 
 class System(Enum):
     WINDOWS = 1
@@ -62,16 +70,19 @@ class UbisoftGame:
     product_id: str = ""
     considered_for_sending: bool = False
 
+    @property
+    def galaxy_id(self):
+        # GOG's database maps these space ids to the wrong game
+        if self.space_id in WRONG_SPACE_IDS and self.launch_id:
+            return self.launch_id
+        return self.space_id or self.launch_id
+
     def as_local_game(self):
         status = self.status if self.status is not None else GameStatus.Unknown
-        if not self.space_id:
-            return LocalGame(self.launch_id, GameStatusTranslator[status])
-        else:
-            return LocalGame(self.space_id, GameStatusTranslator[status])
+        return LocalGame(self.galaxy_id, GameStatusTranslator[status])
 
     def as_galaxy_game(self):
-        passed_id = self.space_id if self.space_id else self.launch_id
-        return Game(passed_id, self.name, [], LicenseInfo(LicenseType.SinglePurchase))
+        return Game(self.galaxy_id, self.name, [], LicenseInfo(LicenseType.SinglePurchase))
 
 
 def get_game_status_key(game: UbisoftGame) -> str:
@@ -83,3 +94,4 @@ class WatchedProcess:
     timeout: float
     type: ProcessType
     game: Optional[UbisoftGame]
+
