@@ -20,6 +20,5 @@ Pipfile
 requirements/dev.txt
 
 # distribution packages
-uplay_v*.zip
-windows.zip
-macos_*.zip
+win_*.zip
+macosx_*.zip
