@@ -1,6 +1,12 @@
-__version__ = '0.61.0'
+__version__ = '0.62.0'
 __branch__ = "galaxy-2.1"
 __changelog__ = {
+    "0.62.0": """
+        - add a new vdat parsing method to support the new Ubisoft Connect configuration format
+        - fixed an issue in which the legacy games weren't shown as expected (entitlement/configuration logic adds stuff but not enough for the external gogdb)
+        - fixed a potential bug in which the games originating from the configuration would be deduped with the entitlements
+        - now properly ships with a mac & windows build
+    """,
     "0.61.0": """
         - fixed authentification flow due to Ubisoft removing the "ready" and "change_domain" endpoints
         - fixed a bug in which the entitlements would show the whole catalogue instead of the owned games

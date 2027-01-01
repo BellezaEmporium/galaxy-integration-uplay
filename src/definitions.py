@@ -8,10 +8,9 @@ from galaxy.api.types import LocalGameState, LocalGame, Game, LicenseInfo, Licen
 
 # GOG's database has no usable entry for these space ids
 WRONG_SPACE_IDS = frozenset({
-    "d5af62ba-2ffe-40a3-977a-43dc494b8e23",  # Splinter Cell
-    "3008f7f0-250e-44d8-b35c-b30dc21a39c0",  # The Settlers Online
-    "c2294cd6-bd01-4f19-81e9-4e5d32cb763a",  # For Honor
-    "f1b3ed7c-774c-4662-8110-f0293305f2e8",  # Heroes of Might & Magic II
+    "d5af62ba-2ffe-40a3-977a-43dc494b8e23",  # Splinter Cell (Tom Clancy's Splinter Cell)
+    "3008f7f0-250e-44d8-b35c-b30dc21a39c0",  # The Settlers Online (seen as TSO)
+    "f1b3ed7c-774c-4662-8110-f0293305f2e8",  # Heroes of Might & Magic II (GOG sees it as HOMM 2 Gold Edition)
 })
 
 
